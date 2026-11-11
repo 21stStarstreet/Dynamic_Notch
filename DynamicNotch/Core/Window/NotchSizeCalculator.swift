@@ -78,8 +78,8 @@ struct NotchSizeCalculator {
         let minWidth: CGFloat
 
         if case .clipboard = content {
-            hPadding = 54.0
-            minWidth = max(baseNotchWidth + 50.0, 260.0)
+            hPadding = isFloating ? 32.0 : 60.0
+            minWidth = max(baseNotchWidth + 60.0, 380.0)
         } else if case .shelf = content {
             hPadding = 48.0
             minWidth = max(baseNotchWidth + 60.0, 360.0)
@@ -113,6 +113,9 @@ struct NotchSizeCalculator {
         } else if case .quickReminderSaved = content {
             hPadding = 52.0
             minWidth = max(baseNotchWidth + 50.0, 300.0)
+        } else if case .scribble = content {
+            hPadding = 30.0
+            minWidth = max(baseNotchWidth + 60.0, 380.0)
         } else if case .accessibilityPermissionRequired = content {
             hPadding = 0.0
             minWidth = max(baseNotchWidth + 40.0, 276.0)
@@ -204,20 +207,28 @@ struct NotchSizeCalculator {
                 return (baseRaw, normalBodyHeight)
             }
 
-        // ── Download (Phase 2 Faz 4: 34×34 Badge + 2-Row Name/Folder & Speed/Progress Stack) ──
-        // Height: 7pt top + 42pt content + 11pt bottom = 60pt below cutout.
-        case .download(let item):
-            let nameW     = min(max(measureText(item.filename, font: mediumFont), 130), 210)
-            let subtitleStr = item.totalBytes > 0
-                ? "\(item.sourceFolderName) • 999.9 MB / 999.9 MB"
-                : "\(item.sourceFolderName) • 999.9 MB"
-            let subtitleW = min(measureText(subtitleStr, font: subtitleFont), 200)
-            let leadingW  = max(nameW, subtitleW)
-            let speedW    = measureText("128.5 MB/s", font: badgeFont)
-            let percentW  = measureText("%100", font: badgeFont)
-            let trailingW = max(speedW, percentW)
-            let raw       = 34 + 11 + leadingW + 16 + trailingW
-            return (raw, 60)
+        // ── Download (Phase 2 Faz 4: Multi-download list or Single 34×34 Badge) ──
+        case .download(let primary, let all):
+            let count = max(1, all.count)
+            if count <= 1 {
+                let nameW     = min(max(measureText(primary.filename, font: mediumFont), 130), 210)
+                let subtitleStr = primary.totalBytes > 0
+                    ? "\(primary.sourceFolderName) • 999.9 MB / 999.9 MB"
+                    : "\(primary.sourceFolderName) • 999.9 MB"
+                let subtitleW = min(measureText(subtitleStr, font: subtitleFont), 200)
+                let leadingW  = max(nameW, subtitleW)
+                let speedW    = measureText("128.5 MB/s", font: badgeFont)
+                let percentW  = measureText("%100", font: badgeFont)
+                let trailingW = max(speedW, percentW)
+                let raw       = 34 + 11 + leadingW + 16 + trailingW
+                return (raw, 60)
+            } else if count == 2 {
+                return (330, 106)
+            } else if count == 3 {
+                return (340, 152)
+            } else {
+                return (340, 168)
+            }
 
         // ── Battery (Phase 2 Faz 1: Distinct Charging, Low+Toggle, Full+Badge Layouts) ──
         // Charging: 260pt total width (208 raw + 52 hPadding), 42pt body height.
@@ -377,6 +388,14 @@ struct NotchSizeCalculator {
         case .quickNote:
             return (352, 148)
 
+        // ── Scribble Handwriting Canvas ───────────────────────────────────────────
+        // Height: 176pt below cutout (6pt top clearance + 155pt content + 15pt bottom margin).
+        // Concentric equidistant margins: exactly 15pt to side borders and 15pt to bottom border.
+        case .scribble:
+            let isFloating = NotchPositionCalculator.isFloatingCapsule(for: screen)
+            let bodyH: CGFloat = isFloating ? 180.0 : 176.0
+            return (350, bodyH)
+
         // ── Quick Note Saved HUD ──────────────────────────────────────────────────
         // Height: 52pt below cutout (standard system HUD).
         case .quickNoteSaved(let title):
@@ -431,25 +450,20 @@ struct NotchSizeCalculator {
         case .timerSetup:
             return (296, 72)
 
-        // ── Clipboard History Manager ──────────────────────────────────────────────
-        // Height: 112pt below cutout. Symmetrical, balanced Apple Liquid Glass card layout.
-        // Proportional margins: 18pt sides, 15pt bottom, 7pt top clearance below cutout.
-        // Body height = 7pt top + 22pt header + 8pt gap + 60pt card + 15pt bottom = 112pt.
+        // ── Clipboard History Manager (Proportional Spotlight Modal + Concentric Selector Rail) ──
+        // Fixed 428pt inner width (488pt notched / 460pt floating), 32pt concentric bottom corners.
         case .clipboard(let items):
-            let count = items.count
-            let rawWidth: CGFloat
-            if count <= 0 {
-                rawWidth = 240
-            } else if count == 1 {
-                rawWidth = 264
-            } else if count == 2 {
-                rawWidth = 336
-            } else if count == 3 {
-                rawWidth = 422
+            let isFloating = NotchPositionCalculator.isFloatingCapsule(for: screen)
+            let internalH: CGFloat
+            if items.isEmpty {
+                internalH = 148.0
+            } else if items.count == 1 {
+                internalH = 156.0
             } else {
-                rawWidth = 440
+                internalH = 196.0
             }
-            return (rawWidth, 112)
+            let bodyH: CGFloat = isFloating ? (internalH + 18.0) : (internalH + 26.0)
+            return (428.0, bodyH)
 
         // ── Screenshot Capture Alert (AirPods-style Vertical Layout) ──────────────
         // Height: ~238pt below cutout (header + 114pt hero stage + circular action dock + proportional bottom margin)

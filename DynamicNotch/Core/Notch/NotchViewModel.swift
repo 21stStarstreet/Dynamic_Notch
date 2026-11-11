@@ -41,6 +41,8 @@ final class NotchViewModel: ObservableObject {
     @Published private(set) var isHovered:        Bool       = false
     @Published private(set) var isScreenLocked:   Bool       = false
     @Published private(set) var isLockScreenUnlocking: Bool  = false
+    /// Set to true when an interactive utility card (Quick Note, Scribble, Calendar, etc.) is explicitly opened by hotkey or user action.
+    @Published var isExplicitUtilitySession: Bool            = false
     @Published private(set) var pillSize:         CGSize     = {
         let screen = ScreenHelper.targetScreen
         return NotchPositionCalculator.hiddenFrame(for: screen).size
@@ -540,7 +542,7 @@ final class NotchViewModel: ObservableObject {
         let style = UserDefaults.standard.string(forKey: "animationStyle") ?? "spring"
         switch style {
         case "ease": return .easeInOut(duration: 0.34)
-        case "fast": return .spring(response: 0.30, dampingFraction: 0.72)
+        case "fast": return .spring(response: 0.30, dampingFraction: 0.82)
         default:     return SpringConfig.collapse
         }
     }
@@ -567,7 +569,12 @@ final class NotchViewModel: ObservableObject {
         hoverExitTimer = nil
 
         if hovering {
+            // Guard against redundant re-entrant calls when already hovered and expanded
+            if isHovered && isExpanded { return }
             isHovered = true
+            // When hovering any active card or alert, pause/cancel the idle dismiss timer!
+            dismissTimer?.cancel()
+            dismissTimer = nil
 
             // ONBOARDING & GREETING SHIELD: Never override or alter onboarding/welcome greeting on hover entry
             if isShowingOnboardingOrGreeting {
@@ -606,18 +613,36 @@ final class NotchViewModel: ObservableObject {
                 openSquareMenuFromIdle()
             }
         } else {
+            isHovered = false
+
             // ONBOARDING & GREETING SHIELD: If onboarding or welcome greeting is active, NEVER collapse or dismiss on hover exit!
             // The user must explicitly press Next / Sürdür or Skip to proceed (or greeting finishes its round).
             if isShowingOnboardingOrGreeting {
-                isHovered = false
                 return
             }
 
-            // INTERACTIVE ACTION CARD SHIELD: Cards like Clipboard, Shelf, Timer Setup, Camera Mirror,
-            // Quick Actions Menu, Spaces Switcher, Quick Notes, etc. are persistent interactive utility tools.
-            // Moving the mouse cursor around the screen MUST NEVER dismiss or collapse them!
-            if isInteractiveActionCardActive && shouldSuppressAutoCollapse {
-                isHovered = false
+            // If control or slider is currently being dragged, don't collapse on mouse leave
+            if isInteractingWithControl || isHoveringSlider {
+                return
+            }
+
+            // Quick Access Menu closes 1.0 second after cursor exit
+            if let content = displayedContent, case .emptySquareMenu = content {
+                let duration = content.idleInactivityDuration ?? 1.0
+                scheduleAlertDismiss(duration: duration, for: content)
+                return
+            }
+
+            // User requirement: "cursor da gelirse cursor çıktığından sonra 3 saniye sonrasında otomatik kapanmalı."
+            // The moment cursor leaves an expanded interactive action card, start the 3.0-second auto-close timer immediately!
+            if let alert = currentAlert, alert.isInteractiveActionCard {
+                let duration = alert.idleInactivityDuration ?? 3.0
+                scheduleAlertDismiss(duration: duration, for: alert)
+                return
+            }
+            if let content = displayedContent, content.isInteractiveActionCard {
+                let duration = content.idleInactivityDuration ?? 3.0
+                scheduleAlertDismiss(duration: duration, for: content)
                 return
             }
 
@@ -626,7 +651,7 @@ final class NotchViewModel: ObservableObject {
                 .sink { [weak self] _ in
                     guard let self else { return }
                     if self.isShowingOnboardingOrGreeting { return }
-                    if self.isInteractiveActionCardActive && self.shouldSuppressAutoCollapse {
+                    if self.shouldSuppressAutoCollapse {
                         self.isHovered = false
                         return
                     }
@@ -643,15 +668,25 @@ final class NotchViewModel: ObservableObject {
                         return
                     }
 
-                    // Expanded interactive action cards (Quick Action menu, Spaces, Camera Mirror,
-                    // Clipboard, Shelf, Notes, Reminders, Timer Setup...) close once the cursor leaves.
-                    if self.isInteractiveActionCardActive && self.isExpanded {
-                        self.collapseToIdleOrCompact()
+                    if self.displayedContent == .emptySquareMenu {
+                        self.contentBeforeSquareMenu = nil
+                        self.isShowingSpacesSubpanel = false
+                        if self.activeLiveActivity != nil {
+                            self.showCompactWings()
+                        } else {
+                            self.hideCompletely()
+                        }
                         return
                     }
 
-                    if self.displayedContent == .emptySquareMenu {
-                        self.contentBeforeSquareMenu = nil
+                    if VolumeHUDViewModel.shared.isAudioRouteExpanded {
+                        VolumeHUDViewModel.shared.isAudioRouteExpanded = false
+                        self.dismissCurrentAlert()
+                        return
+                    }
+
+                    if NowPlayingViewModel.shared.isAudioRouteExpanded {
+                        NowPlayingViewModel.shared.isAudioRouteExpanded = false
                         if self.activeLiveActivity != nil {
                             self.showCompactWings()
                         } else {
@@ -663,7 +698,12 @@ final class NotchViewModel: ObservableObject {
                     if let alert = self.currentAlert {
                         if case .onboarding = alert { return }
                         self.alertTriggeredWhileExpanded = false
-                        if VolumeHUDViewModel.shared.isAudioRouteExpanded {
+                        if alert.isInteractiveActionCard {
+                            // Do NOT collapse immediately on mouse exit! Grant a generous idle period or retain if active.
+                            if !self.shouldSuppressAutoCollapse {
+                                let duration = alert.idleInactivityDuration ?? 10.0
+                                self.scheduleAlertDismiss(duration: duration, for: alert)
+                            }
                             return
                         }
                         if alert.prefersCompactPresentation {
@@ -672,6 +712,12 @@ final class NotchViewModel: ObservableObject {
                         } else {
                             self.scheduleAlertDismiss(duration: 1.5, for: alert)
                         }
+                    } else if let content = self.displayedContent, content.isInteractiveActionCard {
+                        if !self.shouldSuppressAutoCollapse {
+                            let duration = content.idleInactivityDuration ?? 10.0
+                            self.scheduleAlertDismiss(duration: duration, for: content)
+                        }
+                        return
                     } else if self.activeLiveActivity != nil {
                         self.showCompactWings()
                     } else {
@@ -822,7 +868,7 @@ final class NotchViewModel: ObservableObject {
             .sink { [weak self] downloads in
                 guard let self else { return }
                 if let first = downloads.first, self.showDownloads {
-                    self.handleIncoming(.download(first))
+                    self.handleIncoming(.download(primary: first, all: downloads))
                 } else {
                     self.endLiveActivity(ofKind: .download)
                 }
@@ -1178,7 +1224,7 @@ final class NotchViewModel: ObservableObject {
                existing.updatesInPlace(with: active, isExpanded: shouldExpand) {
                 if pendingTransitionTarget != nil {
                     pendingTransitionTarget = active
-                } else if isExpanded && isHovered && !isScreenLocked {
+                } else if isExpanded && !isScreenLocked {
                     updateExpandedInPlace(to: active)
                 } else {
                     updateCompactInPlace(to: active)
@@ -1327,7 +1373,7 @@ final class NotchViewModel: ObservableObject {
             }
         }()
         let shouldExpand       = (!alert.prefersCompactPresentation || wasAlreadyExpanded || VolumeHUDViewModel.shared.isAudioRouteExpanded || (activeLiveActivity != nil && !isHUDIndicator)) && !isScreenLocked
-        let duration           = alert.defaultDuration ?? 3.0
+        let duration           = alert.idleInactivityDuration ?? alert.defaultDuration ?? 3.0
 
         if let current = currentAlert, current != alert {
             // Check if this incoming alert is an in-place update of the active indicator
@@ -1414,7 +1460,9 @@ final class NotchViewModel: ObservableObject {
         if case .onboarding = alert { return }
         if case .welcomeGreeting = alert { return }
         if isShowingOnboardingOrGreeting { return }
-        if alert.isInteractiveActionCard { return }
+        if isHovered { return }
+        if isInteractingWithControl || isHoveringSlider { return }
+
         dismissTimer?.cancel()
         dismissTimer = Just(())
             .delay(for: .seconds(duration), scheduler: DispatchQueue.main)
@@ -1426,12 +1474,7 @@ final class NotchViewModel: ObservableObject {
 
     private func onAlertCompleted() {
         defer { schedulePromotionOfDeferredAlerts() }
-        if isShowingOnboardingOrGreeting {
-            return
-        }
-        if isExpanded && (displayedContent?.isInteractiveActionCard == true || currentAlert?.isInteractiveActionCard == true) {
-            dismissTimer?.cancel()
-            dismissTimer = nil
+        if isShowingOnboardingOrGreeting || isHovered || isInteractingWithControl || isHoveringSlider {
             return
         }
         if currentAlert == .shelf && !ShelfManager.shared.items.isEmpty {
@@ -1440,6 +1483,13 @@ final class NotchViewModel: ObservableObject {
         }
         VolumeHUDViewModel.shared.reset()
         dismissTimer?.cancel()
+        dismissTimer = nil
+
+        if isExpanded && (displayedContent?.isInteractiveActionCard == true || currentAlert?.isInteractiveActionCard == true) {
+            collapseToIdleOrCompact()
+            return
+        }
+
         withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
             currentAlert = nil
         }
@@ -1760,6 +1810,10 @@ final class NotchViewModel: ObservableObject {
             currentAlert = nil
         }
 
+        isHovered        = true
+        isExpanded       = true
+        hasActiveContent = true
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1778,9 +1832,7 @@ final class NotchViewModel: ObservableObject {
         )
 
         withAnimation(selectedExpandAnimation) {
-            hasActiveContent = true
-            isExpanded       = true
-            pillSize         = targetSize
+            pillSize = targetSize
         }
     }
 
@@ -1870,6 +1922,8 @@ final class NotchViewModel: ObservableObject {
         let compactSize = NotchPositionCalculator.compactFrame(for: screen).size
         let targetSize  = effectiveTargetSize(for: content, screen: screen)
 
+        let wasExpanded = isExpanded
+
         windowController?.collapseToCompact()
 
         isNotchVisible            = true
@@ -1877,10 +1931,20 @@ final class NotchViewModel: ObservableObject {
         displayedContent          = content
         expandedContentSize       = targetSize
         isCompactWingsSwappingOut = false
-        state                     = .expanded(content)
-        hasActiveContent          = true
-        isExpanded                = false
-        pillSize                  = compactSize
+
+        if wasExpanded {
+            withAnimation(selectedCollapseAnimation) {
+                state            = .expanded(content)
+                hasActiveContent = true
+                isExpanded       = false
+                pillSize         = compactSize
+            }
+        } else {
+            state            = .expanded(content)
+            hasActiveContent = true
+            isExpanded       = false
+            pillSize         = compactSize
+        }
     }
 
     /// Collapses an expanded Compact-First Alert back to its own Compact Wings when the cursor leaves.
@@ -1916,6 +1980,7 @@ final class NotchViewModel: ObservableObject {
     /// Collapses an expanded LiveActivity back to its own Compact Wings when the cursor leaves.
     private func showCompactWings() {
         defer { schedulePromotionOfDeferredAlerts() }
+        isExplicitUtilitySession = false
         guard let live = activeLiveActivity else {
             hideCompletely()
             return
@@ -1978,6 +2043,7 @@ final class NotchViewModel: ObservableObject {
     /// State 1: Smoothly collapse into the physical notch and hide completely.
     private func hideCompletely() {
         defer { schedulePromotionOfDeferredAlerts() }
+        isExplicitUtilitySession = false
         if displayedContent == .cameraMirror {
             CameraCaptureManager.shared.stopSession()
         }
@@ -2153,12 +2219,19 @@ final class NotchViewModel: ObservableObject {
         displayedContent?.isInteractiveActionCard == true || currentAlert?.isInteractiveActionCard == true
     }
 
+    /// `true` while the Clipboard history manager is the active card.
+    var isClipboardActive: Bool {
+        if case .clipboard = displayedContent { return true }
+        if let alert = currentAlert, case .clipboard = alert { return true }
+        return false
+    }
+
     /// Whether leaving the card with the cursor must NOT collapse it right now
     /// (onboarding / permission prompts, active typing sessions, slider or drag interaction).
     var shouldSuppressAutoCollapse: Bool {
         if isShowingOnboardingOrGreeting { return true }
         if isInteractingWithControl || isHoveringSlider { return true }
-        for content in [displayedContent, currentAlert].compactMap({ $0 }) where content.isInteractiveActionCard {
+        for content in [displayedContent, currentAlert].compactMap({ $0 }) {
             if content.isExemptFromAutoCollapse { return true }
             if content.isTextInputCard && windowController?.isPanelKeyWindow == true { return true }
         }
@@ -2173,12 +2246,21 @@ final class NotchViewModel: ObservableObject {
         guard !isShowingOnboardingOrGreeting else { return }
         defer { schedulePromotionOfDeferredAlerts() }
 
+        isExplicitUtilitySession = false
         hoverExitTimer?.cancel()
         hoverExitTimer = nil
         isHovered = false
         isHoveringSlider = false
+        isHoveringInteractiveScrollZone = false
         isInteractingWithControl = false
         contentBeforeSquareMenu = nil
+        isShowingSpacesSubpanel = false
+        VolumeHUDViewModel.shared.isAudioRouteExpanded = false
+        NowPlayingViewModel.shared.isAudioRouteExpanded = false
+
+        if displayedContent == .cameraMirror || currentAlert == .cameraMirror {
+            CameraCaptureManager.shared.stopSession()
+        }
 
         if activeLiveActivity != nil {
             showCompactWings()
@@ -2411,8 +2493,26 @@ final class NotchViewModel: ObservableObject {
     }
 
     func dismissCurrentAlert() {
-        guard currentAlert != nil else { return }
+        guard currentAlert != nil || displayedContent != nil else { return }
         if isShowingOnboardingOrGreeting { return }
+        isExplicitUtilitySession = false
+
+        let isInteractive = currentAlert?.isInteractiveActionCard == true || displayedContent?.isInteractiveActionCard == true
+        if isInteractive {
+            dismissTimer?.cancel()
+            dismissTimer = nil
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                currentAlert = nil
+            }
+            isHovered = false
+            if let live = activeLiveActivity {
+                transitionThroughCutout(to: live, expand: false)
+            } else {
+                hideCompletely()
+            }
+            return
+        }
+
         onAlertCompleted()
     }
 
@@ -2955,7 +3055,18 @@ final class NotchViewModel: ObservableObject {
     // MARK: - Control Interaction Suppression (Prevents card gestures while dragging sliders/scrubbers)
     @Published var isInteractingWithControl: Bool = false
     @Published var isHoveringSlider: Bool = false
+    /// `true` while the cursor is directly over an active scrollable or drawable child region
+    /// (e.g. the drawing pad in Scribble, the carousel cards in Clipboard, the file items strip in Shelf, or lyrics list).
+    /// When `true`, horizontal swipes/drags belong strictly to that child region and do NOT switch to the Quick Action menu.
+    /// When `false` (e.g. cursor is on the header bar, top notch edge, or margins), swiping to the Quick Action menu is fully allowed!
+    @Published var isHoveringInteractiveScrollZone: Bool = false
     private var controlInteractionDebounceWorkItem: DispatchWorkItem?
+
+    func setHoveringInteractiveScrollZone(_ isHovering: Bool) {
+        if isHoveringInteractiveScrollZone != isHovering {
+            isHoveringInteractiveScrollZone = isHovering
+        }
+    }
 
     func beginControlInteraction() {
         controlInteractionDebounceWorkItem?.cancel()
@@ -2995,6 +3106,10 @@ final class NotchViewModel: ObservableObject {
         let screen = ScreenHelper.targetScreen
         let targetSize = effectiveTargetSize(for: .emptySquareMenu, screen: screen)
 
+        isHovered        = true
+        isExpanded       = true
+        hasActiveContent = true
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -3013,19 +3128,43 @@ final class NotchViewModel: ObservableObject {
         )
 
         withAnimation(selectedExpandAnimation) {
-            hasActiveContent = true
-            isExpanded       = true
-            pillSize         = targetSize
+            pillSize = targetSize
         }
 
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
     }
 
-    func switchToSquareMenu() {
+    // MARK: - Quick Action Square Menu Swipe Guard
+
+    /// Determines whether switching to the Quick Action square menu via swipe/drag gestures is allowed.
+    /// Region-targeted (Apple-grade precision):
+    /// - If the cursor is currently inside a dedicated scrollable/drawable zone (Scribble canvas, Clipboard carousel cards,
+    ///   Shelf file strip, Lyrics list, or active sliders), gesture switching is suppressed so that internal scrolling/drawing is 100% smooth.
+    /// - If the cursor is on the header bar, top notch edge, margins, or any non-scrollable region of the card,
+    ///   swiping to the Quick Action menu is fully allowed!
+    var canSwipeToSquareMenu: Bool {
+        guard isExpanded else { return false }
+        guard displayedContent != .emptySquareMenu else { return false }
+        guard !isInteractingWithControl && !isHoveringSlider else { return false }
+        guard !isHoveringInteractiveScrollZone else { return false }
+
+        if VolumeHUDViewModel.shared.isAudioRouteExpanded {
+            return false
+        }
+
+        if isShowingOnboardingOrGreeting {
+            return false
+        }
+
+        return true
+    }
+
+    func switchToSquareMenu(isUserGesture: Bool = false) {
         guard isNotchEnabled && !isScreenLocked && !isNotchTemporarilyHidden && !isMissionControlSuspended else { return }
         guard isExpanded else { return }
         guard displayedContent != .emptySquareMenu else { return }
         guard !isInteractingWithControl && !isHoveringSlider else { return }
+        if isUserGesture && !canSwipeToSquareMenu { return }
 
         // Cancel any pending alert dismiss or hover-exit timer so the Quick Action Menu
         // never gets closed mid-interaction by an expiring alert timer!
@@ -3115,6 +3254,28 @@ final class NotchViewModel: ObservableObject {
             preserveHoverRetention: true,
             transitionGrace: 1.8
         )
+    }
+
+    // MARK: - Scribble HUD Toggle (Option + Shift + W HotKey)
+
+    func toggleScribble() {
+        guard isNotchEnabled && !isScreenLocked else { return }
+        if isNotchTemporarilyHidden {
+            isNotchTemporarilyHidden = false
+        }
+
+        if isExpanded {
+            if case .scribble = displayedContent {
+                dismissCurrentAlert()
+                return
+            }
+            if let current = currentAlert, case .scribble = current {
+                dismissCurrentAlert()
+                return
+            }
+        }
+
+        handleIncoming(.scribble)
     }
 
     // MARK: - Quick Note Toggle (Option + Shift + N HotKey)
@@ -3424,6 +3585,7 @@ final class NotchViewModel: ObservableObject {
 
         isHovered = false
         isHoveringSlider = false
+        isHoveringInteractiveScrollZone = false
         isInteractingWithControl = false
         contentBeforeSquareMenu = nil
         isShowingSpacesSubpanel = false

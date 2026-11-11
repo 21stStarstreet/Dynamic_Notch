@@ -115,7 +115,7 @@ struct NowPlayingInfo: Equatable {
     )
 }
 
-struct DownloadItem: Equatable {
+struct DownloadItem: Equatable, Identifiable {
     var id: String            // stable identifier (file path / UUID)
     var filename: String      // display name without .download extension
     var progress: Double      // 0.0 … 1.0
@@ -123,11 +123,13 @@ struct DownloadItem: Equatable {
     var downloadedBytes: Int64
     var speedBytesPerSec: Double = 0.0
     var sourceFolderName: String = "Downloads"
+    var startDate: Date = Date()
 
     static let empty = DownloadItem(
         id: "", filename: "", progress: 0,
         totalBytes: 0, downloadedBytes: 0,
-        speedBytesPerSec: 0, sourceFolderName: "Downloads"
+        speedBytesPerSec: 0, sourceFolderName: "Downloads",
+        startDate: Date(timeIntervalSince1970: 0)
     )
 }
 
@@ -233,7 +235,7 @@ enum NotchState: Equatable {
 
         // ── LiveActivities (perpetual) ──────────────────────────────────────
         case nowPlaying(NowPlayingInfo)
-        case download(DownloadItem)
+        case download(primary: DownloadItem, all: [DownloadItem])
         case timer(TimerItem)
         case externalDrive([ExternalDriveItem])
         case calendarEvent(CalendarEventItem)
@@ -272,6 +274,12 @@ enum NotchState: Equatable {
         case spotifyAuthorized
         case emptySquareMenu
         case cameraMirror
+        case scribble
+
+        /// Convenience constructor for single download events
+        static func download(_ item: DownloadItem) -> ContentType {
+            .download(primary: item, all: [item])
+        }
 
         // MARK: Category
 
@@ -302,6 +310,10 @@ enum NotchState: Equatable {
                  .emptySquareMenu,
                  .quickNote,
                  .quickReminder,
+                 .scribble,
+                 .calendarEvent,
+                 .calendarAlert,
+                 .externalDrive,
                  .accessibilityPermissionRequired,
                  .onboarding,
                  .welcomeGreeting:
@@ -315,7 +327,7 @@ enum NotchState: Equatable {
         /// auto-collapsed when the cursor leaves them.
         var isExemptFromAutoCollapse: Bool {
             switch self {
-            case .accessibilityPermissionRequired, .onboarding, .welcomeGreeting:
+            case .accessibilityPermissionRequired, .onboarding, .welcomeGreeting, .scribble:
                 return true
             default:
                 return false
@@ -348,6 +360,7 @@ enum NotchState: Equatable {
             case .quickNoteSaved: return "quickNoteSaved"
             case .quickReminder: return "quickReminder"
             case .quickReminderSaved: return "quickReminderSaved"
+            case .scribble: return "scribble"
             case .accessibilityPermissionRequired: return "accessibilityPermissionRequired"
             case .spotifyAuthorized: return "spotifyAuthorized"
             case .emptySquareMenu: return "emptySquareMenu"
@@ -401,6 +414,7 @@ enum NotchState: Equatable {
                  .spotifyAuthorized,
                  .emptySquareMenu,
                  .cameraMirror,
+                 .scribble,
                  .screenRecording,
                  .onboarding,
                  .welcomeGreeting:
@@ -439,7 +453,14 @@ enum NotchState: Equatable {
                   (.shelf, .shelf),
                   (.externalDrive, .externalDrive),
                   (.calendarEvent, .calendarEvent),
-                  (.hotspot, .hotspot):
+                  (.calendarAlert, .calendarEvent),
+                  (.calendarEvent, .calendarAlert),
+                  (.calendarAlert, .calendarAlert),
+                  (.hotspot, .hotspot),
+                  (.hotspotLowBattery, .hotspot),
+                  (.hotspot, .hotspotLowBattery),
+                  (.hotspotLowBattery, .hotspotLowBattery),
+                  (.scribble, .scribble):
                 return true
             default:
                 return false
@@ -478,7 +499,8 @@ enum NotchState: Equatable {
                      (.quickReminder, .quickReminder),
                      (.quickReminderSaved, .quickReminderSaved),
                      (.emptySquareMenu, .emptySquareMenu),
-                     (.cameraMirror, .cameraMirror):
+                     (.cameraMirror, .cameraMirror),
+                     (.scribble, .scribble):
                     return true
                 default:
                     return false
@@ -508,6 +530,7 @@ enum NotchState: Equatable {
             case .spotifyAuthorized:                      return 94
             case .timer:                                  return 85
             case .calendarAlert:                          return 84
+            case .scribble:                               return 81
             case .nowPlaying:                             return 80
             case .quickNote:                              return 79
             case .quickReminder:                          return 79
@@ -542,8 +565,8 @@ enum NotchState: Equatable {
             switch self {
             case .nowPlaying(let info):
                 return !info.isPlaying
-            case .download(let item):
-                return item.progress >= 1.0
+            case .download(let primary, _):
+                return primary.progress >= 1.0
             case .timer(let item):
                 return item.isPaused
             case .externalDrive(let drives):
@@ -554,6 +577,29 @@ enum NotchState: Equatable {
                 return false
             default:
                 return false
+            }
+        }
+
+        /// For interactive utility action cards (Clipboard, Shelf, Notes, Reminders, Timer Setup),
+        /// provides a 3-second auto-dismiss timeout if cursor does not enter, or 3 seconds after cursor exits.
+        /// Quick Access Menu (`.emptySquareMenu`) uses a shorter 1-second cursor-exit wait.
+        var idleInactivityDuration: TimeInterval? {
+            switch self {
+            case .emptySquareMenu:
+                return 1.0
+            case .clipboard,
+                 .shelf,
+                 .timerSetup,
+                 .quickNote,
+                 .quickReminder,
+                 .calendarEvent,
+                 .calendarAlert,
+                 .hotspot,
+                 .externalDrive,
+                 .scribble:
+                return 3.0
+            default:
+                return nil
             }
         }
 
@@ -571,6 +617,7 @@ enum NotchState: Equatable {
             case .calendarAlert:                          return 6.0
             case .accessibilityPermissionRequired:        return nil
             case .spotifyAuthorized:                      return 2.2
+            case .scribble:                               return nil
             case .quickNote:                              return nil
             case .quickNoteSaved:                         return 2.6
             case .quickReminder:                          return nil

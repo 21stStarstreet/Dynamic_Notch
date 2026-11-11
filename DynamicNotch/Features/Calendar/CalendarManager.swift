@@ -30,7 +30,7 @@ final class CalendarManager: ObservableObject {
 
     // MARK: - Private Properties
 
-    private let eventStore = EKEventStore()
+    nonisolated(unsafe) private let eventStore = EKEventStore()
     private var cancellables = Set<AnyCancellable>()
     private var periodicRefreshTimer: AnyCancellable?
     private var alertedEventKeys: Set<String> = []

@@ -2156,7 +2156,11 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         if app.isHidden {
             app.unhide()
         }
-        app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+        if #available(macOS 14.0, *) {
+            app.activate()
+        } else {
+            app.activate(options: .activateAllWindows)
+        }
 
         // Additional AppleScript raise guarantee for stubborn background panels
         if let bid = app.bundleIdentifier, !bid.isEmpty {

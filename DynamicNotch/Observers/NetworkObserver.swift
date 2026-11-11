@@ -41,7 +41,7 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
 
     private let monitor = NWPathMonitor()
     private let queue   = DispatchQueue(
-        label: "com.local.dynamicnotch.network",
+        label: "com.nutreon.dynamicnotch.network",
         qos:   .utility
     )
 

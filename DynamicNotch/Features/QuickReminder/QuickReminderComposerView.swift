@@ -162,6 +162,9 @@ struct QuickReminderComposerView: View {
                 .padding(.vertical, 6)
             }
             .frame(height: 50)
+            .onHover { hovering in
+                NotchViewModel.shared?.setHoveringInteractiveScrollZone(hovering)
+            }
 
             // MARK: - Row 3: Unified Controls Bar (Chips on Left + Actions on Right)
             HStack(alignment: .center, spacing: 6) {

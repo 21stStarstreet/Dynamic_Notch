@@ -32,16 +32,97 @@ struct NotchPositionCalculator {
         var id: String { rawValue }
     }
 
+    // MARK: - Thread-Safe In-Memory Cached Settings
+    // Eliminates high-frequency synchronous disk/IPC access to UserDefaults during 120 FPS animations.
+
+    private static let settingsLock = NSLock()
+
+    private static var _cachedPresentationMode: PresentationMode = {
+        let saved = UserDefaults.standard.string(forKey: "notchPresentationMode") ?? PresentationMode.automatic.rawValue
+        return PresentationMode(rawValue: saved) ?? .automatic
+    }()
+
+    private static var _cachedFloatingPosition: String = {
+        UserDefaults.standard.string(forKey: "floatingIslandPosition") ?? "belowMenuBar"
+    }()
+
+    private static var _hasHardwareNotch: Bool = {
+        if let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) {
+            return true
+        }
+        return (NSScreen.main?.safeAreaInsets.top ?? 0) > 0
+    }()
+
+    private static var isObserverRegistered: Bool = false
+
+    /// Thread-safe accessor for the active presentation mode.
+    static var currentPresentationMode: PresentationMode {
+        get {
+            settingsLock.lock()
+            defer { settingsLock.unlock() }
+            return _cachedPresentationMode
+        }
+        set {
+            settingsLock.lock()
+            _cachedPresentationMode = newValue
+            settingsLock.unlock()
+        }
+    }
+
+    /// Thread-safe accessor for the floating island position setting.
+    static var currentFloatingPosition: String {
+        get {
+            settingsLock.lock()
+            defer { settingsLock.unlock() }
+            return _cachedFloatingPosition
+        }
+        set {
+            settingsLock.lock()
+            _cachedFloatingPosition = newValue
+            settingsLock.unlock()
+        }
+    }
+
+    /// Refreshes cached settings directly from UserDefaults.
+    static func refreshCachedSettings() {
+        let saved = UserDefaults.standard.string(forKey: "notchPresentationMode") ?? PresentationMode.automatic.rawValue
+        let position = UserDefaults.standard.string(forKey: "floatingIslandPosition") ?? "belowMenuBar"
+        let hasNotch = (NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) != nil) || ((NSScreen.main?.safeAreaInsets.top ?? 0) > 0)
+        settingsLock.lock()
+        _cachedPresentationMode = PresentationMode(rawValue: saved) ?? .automatic
+        _cachedFloatingPosition = position
+        _hasHardwareNotch = hasNotch
+        settingsLock.unlock()
+    }
+
+    private static func ensureObserverRegistered() {
+        settingsLock.lock()
+        if isObserverRegistered {
+            settingsLock.unlock()
+            return
+        }
+        isObserverRegistered = true
+        settingsLock.unlock()
+
+        NotificationCenter.default.addObserver(
+            forName: .notchPresentationModeChanged,
+            object: nil,
+            queue: .main
+        ) { _ in
+            refreshCachedSettings()
+        }
+    }
+
     /// Returns true if the screen should render as an autonomous floating Dynamic Island capsule.
     static func isFloatingCapsule(for screen: NSScreen) -> Bool {
-        let savedMode = UserDefaults.standard.string(forKey: "notchPresentationMode") ?? PresentationMode.automatic.rawValue
-        switch savedMode {
-        case PresentationMode.floatingCapsule.rawValue:
+        ensureObserverRegistered()
+        switch currentPresentationMode {
+        case .floatingCapsule:
             return true
-        case PresentationMode.physicalNotch.rawValue:
+        case .physicalNotch:
             return false
-        default:
-            return !hasPhysicalNotch(screen: screen)
+        case .automatic:
+            return screen.safeAreaInsets.top == 0
         }
     }
 
@@ -57,8 +138,8 @@ struct NotchPositionCalculator {
     /// In normal desktop space, floats 10pt below the macOS menu bar.
     /// In full-screen space or when menu bar is hidden, floats 10pt below the screen top bezel.
     static func floatingTopOffset(for screen: NSScreen) -> CGFloat {
-        let positionSetting = UserDefaults.standard.string(forKey: "floatingIslandPosition") ?? "belowMenuBar"
-        if positionSetting == "screenTop" {
+        ensureObserverRegistered()
+        if currentFloatingPosition == "screenTop" {
             return 10.0
         }
 
@@ -181,23 +262,33 @@ struct NotchPositionCalculator {
 
     // MARK: - Convenience Queries
 
-    static func effectiveNotchHeight(for screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]) -> CGFloat {
-        if isFloatingCapsule(for: screen) {
+    static func effectiveNotchHeight(for screen: NSScreen? = nil) -> CGFloat {
+        let target = screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let target else { return 34.0 }
+        if isFloatingCapsule(for: target) {
             return compactFloatingIslandSize.height
         }
-        return screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 34.0
+        return target.safeAreaInsets.top > 0 ? target.safeAreaInsets.top : 34.0
     }
 
-    static func hasPhysicalNotch(screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]) -> Bool {
-        screen.safeAreaInsets.top > 0
+    static func hasPhysicalNotch(screen: NSScreen? = nil) -> Bool {
+        if let screen = screen {
+            return screen.safeAreaInsets.top > 0
+        }
+        settingsLock.lock()
+        defer { settingsLock.unlock() }
+        return _hasHardwareNotch
     }
 
-    static func hasNotch(screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]) -> Bool {
-        !isFloatingCapsule(for: screen)
+    static func hasNotch(screen: NSScreen? = nil) -> Bool {
+        let target = screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let target else { return false }
+        return !isFloatingCapsule(for: target)
     }
 
-    static func notchHeight(screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]) -> CGFloat {
-        screen.safeAreaInsets.top
+    static func notchHeight(screen: NSScreen? = nil) -> CGFloat {
+        let target = screen ?? NSScreen.main ?? NSScreen.screens.first
+        return target?.safeAreaInsets.top ?? 0.0
     }
 
     // MARK: - Satellite Orb Geometry (Dual Live Activity)

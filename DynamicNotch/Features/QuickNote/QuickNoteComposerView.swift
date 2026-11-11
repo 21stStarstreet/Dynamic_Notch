@@ -121,6 +121,9 @@ struct QuickNoteComposerView: View {
                 .padding(.vertical, 6)
             }
             .frame(height: 62)
+            .onHover { hovering in
+                NotchViewModel.shared?.setHoveringInteractiveScrollZone(hovering)
+            }
 
             // MARK: - Footer Actions Row
             HStack(alignment: .center, spacing: 8) {

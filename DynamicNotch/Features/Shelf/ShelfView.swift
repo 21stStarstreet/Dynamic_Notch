@@ -25,10 +25,15 @@ struct ShelfView: View {
             headerView
 
             // Content: Empty Drop Zone or Horizontal Item Strip
-            if manager.items.isEmpty {
-                emptyDropTargetView
-            } else {
-                itemsScrollView
+            Group {
+                if manager.items.isEmpty {
+                    emptyDropTargetView
+                } else {
+                    itemsScrollView
+                }
+            }
+            .onHover { hovering in
+                NotchViewModel.shared?.setHoveringInteractiveScrollZone(hovering)
             }
         }
         .padding(.horizontal, 4)

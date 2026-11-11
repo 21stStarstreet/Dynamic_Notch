@@ -48,6 +48,7 @@ final class ClipboardObserver: ObservableObject {
             case text(String)
             case image
             case file(URL)
+            case files([URL])
             case url(URL)
 
             var systemIcon: String {
@@ -56,6 +57,8 @@ final class ClipboardObserver: ObservableObject {
                     return "doc.text.fill"
                 case .image:
                     return "photo.fill"
+                case .files:
+                    return "doc.on.doc.fill"
                 case .file(let url):
                     let ext = url.pathExtension.lowercased()
                     switch ext {
@@ -88,15 +91,30 @@ final class ClipboardObserver: ObservableObject {
 
     // MARK: - Private Properties
 
+    private struct PasteboardSnapshot {
+        let discoveredFileURLs: [URL]
+        let imageData: Data?
+        let fallbackImage: NSImage?
+        let webURL: URL?
+        let stringValue: String?
+    }
+
     private var pollingTimer: AnyCancellable?
     private var lastChangeCount: Int = 0
     private var isInternalCopy: Bool = false
     private let maxItems: Int = 8
+    private let processingQueue = DispatchQueue(label: "com.dynamicnotch.clipboard.processing", qos: .userInitiated)
 
     // MARK: - Initialization
 
     init() {
-        lastChangeCount = NSPasteboard.general.changeCount
+        if Thread.isMainThread {
+            lastChangeCount = NSPasteboard.general.changeCount
+        } else {
+            DispatchQueue.main.sync {
+                lastChangeCount = NSPasteboard.general.changeCount
+            }
+        }
         startMonitoring()
     }
 
@@ -121,6 +139,8 @@ final class ClipboardObserver: ObservableObject {
     }
 
     private func inspectPasteboard() {
+        dispatchPrecondition(condition: .onQueue(.main))
+
         let pasteboard = NSPasteboard.general
         let currentCount = pasteboard.changeCount
 
@@ -133,9 +153,79 @@ final class ClipboardObserver: ObservableObject {
             return
         }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.parsePasteboard(pasteboard)
+        // Snapshot NSPasteboard exclusively on the Main Thread (AppKit's NSPasteboard is NOT thread-safe),
+        // then perform file/image processing on a dedicated serial background queue.
+        guard let snapshot = capturePasteboardSnapshot(pasteboard) else { return }
+
+        processingQueue.async { [weak self] in
+            self?.processSnapshot(snapshot)
         }
+    }
+
+    private func capturePasteboardSnapshot(_ pasteboard: NSPasteboard) -> PasteboardSnapshot? {
+        dispatchPrecondition(condition: .onQueue(.main))
+
+        guard let types = pasteboard.types, !types.isEmpty else { return nil }
+
+        // 1. Files / Folders & URL objects
+        var discoveredURLs: [URL] = []
+        var firstWebURL: URL? = nil
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            for url in urls {
+                if url.isFileURL {
+                    discoveredURLs.append(url)
+                } else if firstWebURL == nil,
+                          let scheme = url.scheme?.lowercased(),
+                          (scheme == "http" || scheme == "https") {
+                    firstWebURL = url
+                }
+            }
+        }
+        if discoveredURLs.isEmpty,
+           let paths = pasteboard.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String] {
+            discoveredURLs.append(contentsOf: paths.map { URL(fileURLWithPath: $0) })
+        }
+
+        if !discoveredURLs.isEmpty {
+            return PasteboardSnapshot(
+                discoveredFileURLs: discoveredURLs,
+                imageData: nil,
+                fallbackImage: nil,
+                webURL: nil,
+                stringValue: nil
+            )
+        }
+
+        // 2. Images (prefer immutable raw bytes so decoding happens off main thread)
+        var imageData: Data? = nil
+        var fallbackImage: NSImage? = nil
+        if types.contains(.png), let data = pasteboard.data(forType: .png), !data.isEmpty {
+            imageData = data
+        } else if types.contains(.tiff), let data = pasteboard.data(forType: .tiff), !data.isEmpty {
+            imageData = data
+        } else if pasteboard.canReadObject(forClasses: [NSImage.self], options: nil) {
+            fallbackImage = pasteboard.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage
+        }
+
+        if imageData != nil || fallbackImage != nil {
+            return PasteboardSnapshot(
+                discoveredFileURLs: [],
+                imageData: imageData,
+                fallbackImage: fallbackImage,
+                webURL: firstWebURL,
+                stringValue: nil
+            )
+        }
+
+        // 3. Web URLs or Plain Text
+        let stringValue = firstWebURL == nil ? pasteboard.string(forType: .string) : nil
+        return PasteboardSnapshot(
+            discoveredFileURLs: [],
+            imageData: nil,
+            fallbackImage: nil,
+            webURL: firstWebURL,
+            stringValue: stringValue
+        )
     }
 
     private static func isSameContent(_ a: ClipboardItem, _ b: ClipboardItem) -> Bool {
@@ -143,60 +233,117 @@ final class ClipboardObserver: ObservableObject {
         case (.text(let x), .text(let y)): return x == y
         case (.url(let x), .url(let y)):   return x == y
         case (.file(let x), .file(let y)): return x == y
+        case (.files(let x), .files(let y)): return x == y
         default: return false
         }
     }
 
-    private func parsePasteboard(_ pasteboard: NSPasteboard) {
+    private func processSnapshot(_ snapshot: PasteboardSnapshot) {
         var createdItem: ClipboardItem? = nil
 
-        // 1. Files / Folders (Finder copies)
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-           let firstURL = urls.first,
-           firstURL.isFileURL {
-            let filename = firstURL.lastPathComponent
-            let isDir = (try? firstURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-            let icon = NSWorkspace.shared.icon(forFile: firstURL.path)
+        // 1. Files / Folders (Finder copies - supports single and multi-file selections)
+        var uniqueURLs: [URL] = []
+        var seenPaths = Set<String>()
+        for url in snapshot.discoveredFileURLs {
+            if seenPaths.insert(url.path).inserted {
+                uniqueURLs.append(url)
+            }
+        }
 
-            var detail = isDir ? "Klasör" : firstURL.pathExtension.uppercased()
-            if detail.isEmpty { detail = "Dosya" }
+        if !uniqueURLs.isEmpty {
+            let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
 
-            var thumbnail: NSImage? = nil
-            let imageExtensions = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"]
-            if imageExtensions.contains(firstURL.pathExtension.lowercased()) {
-                if let fileImage = NSImage(contentsOf: firstURL) {
+            if uniqueURLs.count == 1, let firstURL = uniqueURLs.first {
+                let filename = firstURL.lastPathComponent
+                let isDir = (try? firstURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+                let icon = NSWorkspace.shared.icon(forFile: firstURL.path)
+                icon.size = NSSize(width: 128, height: 128)
+
+                var detail = isDir ? (isTurkish ? "Klasör" : "Folder") : firstURL.pathExtension.uppercased()
+                if detail.isEmpty { detail = isTurkish ? "Dosya" : "File" }
+
+                var thumbnail: NSImage? = nil
+                let imageExtensions = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"]
+                if imageExtensions.contains(firstURL.pathExtension.lowercased()) {
+                    if let fileImage = NSImage(contentsOf: firstURL) {
+                        thumbnail = fileImage
+                    }
+                }
+
+                createdItem = ClipboardItem(
+                    type: .file(firstURL),
+                    displayName: filename,
+                    detailText: detail,
+                    preview: thumbnail ?? icon,
+                    rawContent: firstURL
+                )
+            } else {
+                let count = uniqueURLs.count
+                let firstURL = uniqueURLs[0]
+                let firstFilename = firstURL.lastPathComponent
+                let otherCount = count - 1
+
+                let displayName: String
+                if isTurkish {
+                    displayName = "\(firstFilename) ve \(otherCount) dosya daha"
+                } else {
+                    displayName = "\(firstFilename) and \(otherCount) more file\(otherCount > 1 ? "s" : "")"
+                }
+
+                var totalBytes: Int64 = 0
+                var hasValidSize = false
+                for url in uniqueURLs {
+                    if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                       let size = values.fileSize {
+                        totalBytes += Int64(size)
+                        hasValidSize = true
+                    }
+                }
+
+                let detailText: String
+                if hasValidSize && totalBytes > 0 {
+                    let sizeStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                    detailText = isTurkish ? "\(count) Dosya • \(sizeStr)" : "\(count) Files • \(sizeStr)"
+                } else {
+                    detailText = isTurkish ? "\(count) Dosya" : "\(count) Files"
+                }
+
+                let icon = NSWorkspace.shared.icon(forFile: firstURL.path)
+                icon.size = NSSize(width: 128, height: 128)
+                var thumbnail: NSImage? = nil
+                let imageExtensions = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"]
+                if imageExtensions.contains(firstURL.pathExtension.lowercased()),
+                   let fileImage = NSImage(contentsOf: firstURL) {
                     thumbnail = fileImage
                 }
-            }
 
-            createdItem = ClipboardItem(
-                type: .file(firstURL),
-                displayName: filename,
-                detailText: detail,
-                preview: thumbnail ?? icon,
-                rawContent: firstURL
-            )
+                createdItem = ClipboardItem(
+                    type: .files(uniqueURLs),
+                    displayName: displayName,
+                    detailText: detailText,
+                    preview: thumbnail ?? icon,
+                    rawContent: uniqueURLs
+                )
+            }
         }
         // 2. Images (Screenshots, copied bitmaps, photos)
-        else if let image = pasteboard.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage {
+        else if let image = snapshot.imageData.flatMap({ NSImage(data: $0) }) ?? snapshot.fallbackImage {
+            let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
             let size = image.size
             let detail = "\(Int(size.width)) × \(Int(size.height))"
 
             createdItem = ClipboardItem(
                 type: .image,
-                displayName: "Görüntü",
+                displayName: isTurkish ? "Görüntü" : "Image",
                 detailText: detail,
                 preview: image,
                 rawContent: image
             )
         }
         // 3. Web URLs (either as NSURL object or plain text string)
-        else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-                let firstURL = urls.first,
-                !firstURL.isFileURL,
-                let scheme = firstURL.scheme?.lowercased(),
-                (scheme == "http" || scheme == "https") {
-            let host = firstURL.host ?? "Web Bağlantısı"
+        else if let firstURL = snapshot.webURL {
+            let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
+            let host = firstURL.host ?? (isTurkish ? "Web Bağlantısı" : "Web Link")
             createdItem = ClipboardItem(
                 type: .url(firstURL),
                 displayName: host,
@@ -205,11 +352,12 @@ final class ClipboardObserver: ObservableObject {
                 rawContent: firstURL
             )
         }
-        else if let urlString = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        else if let urlString = snapshot.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                 let validURL = URL(string: urlString),
                 let scheme = validURL.scheme?.lowercased(),
                 (scheme == "http" || scheme == "https") {
-            let host = validURL.host ?? "Web Bağlantısı"
+            let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
+            let host = validURL.host ?? (isTurkish ? "Web Bağlantısı" : "Web Link")
             createdItem = ClipboardItem(
                 type: .url(validURL),
                 displayName: host,
@@ -219,11 +367,17 @@ final class ClipboardObserver: ObservableObject {
             )
         }
         // 4. Plain / Formatted Text
-        else if let text = pasteboard.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        else if let text = snapshot.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
             let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let charCount = clean.count
             let lineCount = clean.components(separatedBy: .newlines).count
-            let detail = lineCount > 1 ? "\(lineCount) satır • \(charCount) harf" : "\(charCount) karakter"
+            let detail: String
+            if isTurkish {
+                detail = lineCount > 1 ? "\(lineCount) satır • \(charCount) harf" : "\(charCount) karakter"
+            } else {
+                detail = lineCount > 1 ? "\(lineCount) lines • \(charCount) chars" : "\(charCount) chars"
+            }
 
             let lines = clean.components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -272,6 +426,13 @@ final class ClipboardObserver: ObservableObject {
 
     /// Restores the selected item back to macOS NSPasteboard with appropriate data flavor.
     func copyBackToClipboard(_ item: ClipboardItem) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.copyBackToClipboard(item)
+            }
+            return
+        }
+
         let pasteboard = NSPasteboard.general
         isInternalCopy = true
         pasteboard.clearContents()
@@ -290,6 +451,11 @@ final class ClipboardObserver: ObservableObject {
             }
         case .file(let url):
             pasteboard.writeObjects([url as NSURL])
+            pasteboard.setPropertyList([url.path], forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))
+        case .files(let urls):
+            pasteboard.writeObjects(urls as [NSURL])
+            let paths = urls.map(\.path)
+            pasteboard.setPropertyList(paths, forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))
         case .url(let url):
             pasteboard.writeObjects([url as NSURL])
             pasteboard.setString(url.absoluteString, forType: .string)

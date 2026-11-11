@@ -16,7 +16,7 @@ enum SpringConfig {
     static let compactAppear = Animation.spring(response: 0.36, dampingFraction: 0.66, blendDuration: 0.0)
 
     /// Collapse: silky retraction with subtle fluid suction into the hardware notch.
-    static let collapse = Animation.spring(response: 0.38, dampingFraction: 0.70, blendDuration: 0.0)
+    static let collapse = Animation.spring(response: 0.36, dampingFraction: 0.82, blendDuration: 0.0)
 
     /// Content crossfade / morph (e.g. now-playing → battery alert, or radial menu ↔ spaces).
     static let contentTransition = Animation.spring(response: 0.40, dampingFraction: 0.64, blendDuration: 0.0)

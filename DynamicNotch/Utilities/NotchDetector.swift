@@ -9,13 +9,18 @@ import AppKit
 enum NotchDetector {
 
     /// Returns true if the given screen has a physical top safe-area cutout (notch).
-    static func hasPhysicalNotch(on screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]) -> Bool {
-        screen.safeAreaInsets.top > 0
+    static func hasPhysicalNotch(on screen: NSScreen? = nil) -> Bool {
+        let target = screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let target else { return false }
+        return target.safeAreaInsets.top > 0
     }
 
     /// Computes the exact horizontal gap between the left and right menu bar
     /// auxiliary areas when macOS reports them, falling back to `NotchPositionCalculator`.
-    static func hardwareCutoutRect(on screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]) -> NSRect {
+    static func hardwareCutoutRect(on screen: NSScreen? = nil) -> NSRect {
+        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return .zero
+        }
         let topInset = screen.safeAreaInsets.top
         guard topInset > 0 else {
             return NotchPositionCalculator.idleFrame(for: screen)

@@ -152,6 +152,9 @@
 		C10B0BF01001000100000006 /* QuickReminderComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0BF01001000100000005 /* QuickReminderComposerView.swift */; };
 		C10B0BF01001000100000008 /* QuickReminderSavedAlertView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0BF01001000100000007 /* QuickReminderSavedAlertView.swift */; };
 		C10B0C101001000100000002 /* SpotifyPermissionHotKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C101001000100000001 /* SpotifyPermissionHotKeyManager.swift */; };
+		C10B0C201001000100000002 /* ScribbleRecognitionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C201001000100000001 /* ScribbleRecognitionEngine.swift */; };
+		C10B0C201001000100000004 /* ScribbleCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C201001000100000003 /* ScribbleCanvasView.swift */; };
+		C10B0C201001000100000006 /* ScribbleHotKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C201001000100000005 /* ScribbleHotKeyManager.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -302,6 +305,9 @@
 		C10B0BF01001000100000005 /* QuickReminderComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReminderComposerView.swift; sourceTree = "<group>"; };
 		C10B0BF01001000100000007 /* QuickReminderSavedAlertView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReminderSavedAlertView.swift; sourceTree = "<group>"; };
 		C10B0C101001000100000001 /* SpotifyPermissionHotKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyPermissionHotKeyManager.swift; sourceTree = "<group>"; };
+		C10B0C201001000100000001 /* ScribbleRecognitionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribbleRecognitionEngine.swift; sourceTree = "<group>"; };
+		C10B0C201001000100000003 /* ScribbleCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribbleCanvasView.swift; sourceTree = "<group>"; };
+		C10B0C201001000100000005 /* ScribbleHotKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribbleHotKeyManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -414,8 +420,19 @@
 				C10B0B5F0001000100000000 /* Onboarding */,
 				C10B0BE01001000100000000 /* QuickNote */,
 				C10B0BF01001000100000000 /* QuickReminder */,
+				C10B0C201001000100000000 /* Scribble */,
 			);
 			path = Features;
+			sourceTree = "<group>";
+		};
+		C10B0C201001000100000000 /* Scribble */ = {
+			isa = PBXGroup;
+			children = (
+				C10B0C201001000100000001 /* ScribbleRecognitionEngine.swift */,
+				C10B0C201001000100000003 /* ScribbleCanvasView.swift */,
+				C10B0C201001000100000005 /* ScribbleHotKeyManager.swift */,
+			);
+			path = Scribble;
 			sourceTree = "<group>";
 		};
 		C10B0BE01001000100000000 /* QuickNote */ = {
@@ -1027,6 +1044,9 @@
 				C10B0BF01001000100000004 /* QuickReminderHotKeyManager.swift in Sources */,
 				C10B0BF01001000100000006 /* QuickReminderComposerView.swift in Sources */,
 				C10B0BF01001000100000008 /* QuickReminderSavedAlertView.swift in Sources */,
+				C10B0C201001000100000002 /* ScribbleRecognitionEngine.swift in Sources */,
+				C10B0C201001000100000004 /* ScribbleCanvasView.swift in Sources */,
+				C10B0C201001000100000006 /* ScribbleHotKeyManager.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1106,8 +1126,8 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				OTHER_CODE_SIGN_FLAGS = "--requirements '=designated => identifier \"com.local.dynamicnotch\"'";
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.dynamicnotch;
+				OTHER_CODE_SIGN_FLAGS = "--requirements '=designated => identifier \"com.nutreon.dynamicnotch\"'";
+				PRODUCT_BUNDLE_IDENTIFIER = com.nutreon.dynamicnotch;
 				PRODUCT_NAME = DynamicNotch;
 				SDKROOT = macosx;
 			};
@@ -1126,8 +1146,8 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				OTHER_CODE_SIGN_FLAGS = "--requirements '=designated => identifier \"com.local.dynamicnotch\"'";
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.dynamicnotch;
+				OTHER_CODE_SIGN_FLAGS = "--requirements '=designated => identifier \"com.nutreon.dynamicnotch\"'";
+				PRODUCT_BUNDLE_IDENTIFIER = com.nutreon.dynamicnotch;
 				PRODUCT_NAME = DynamicNotch;
 				SDKROOT = macosx;
 			};

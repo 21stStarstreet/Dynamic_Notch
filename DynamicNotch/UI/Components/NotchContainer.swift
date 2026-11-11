@@ -57,7 +57,16 @@ struct NotchContainerView: View {
         if viewModel.isMenuBarDodging && !viewModel.isShowingOnboardingOrGreeting {
             return NotchPositionCalculator.hiddenFrame(for: screen).size
         }
-        return viewModel.pillSize
+        var size = viewModel.pillSize
+        if !isFloating {
+            // Floor Clamping (Taban Bariyeri):
+            // Yay (spring) animasyonu dalgalanması (undershoot) sırasında sanal çentik
+            // hiçbir zaman fiziksel MacBook donanım çentiğinin boyutlarının altına inemez.
+            // Bu sayede gerçek çentik sınırların dışına taşmaz ve alttan çıkıntı yapmaz.
+            size.height = max(size.height, topCutoutClearance)
+            size.width  = max(size.width, physicalCutoutWidth)
+        }
+        return size
     }
 
     private var topEarRadius: CGFloat {
@@ -70,9 +79,9 @@ struct NotchContainerView: View {
                 return 40.0
             case .screenshot:
                 return 38.0
-            case .clipboard, .noInternet, .shelf, .quickNote, .quickReminder:
+            case .noInternet, .shelf, .quickNote, .quickReminder, .scribble:
                 return 12.0
-            case .onboarding, .emptySquareMenu, .welcomeGreeting, .cameraMirror:
+            case .clipboard, .onboarding, .emptySquareMenu, .welcomeGreeting, .cameraMirror:
                 return 14.0
             case .timer, .timerSetup:
                 return NotchPositionCalculator.expandedTopEarRadius
@@ -102,9 +111,11 @@ struct NotchContainerView: View {
                 return 44.0
             case .accessibilityPermissionRequired:
                 return 26.0
-            case .clipboard, .noInternet, .quickReminder, .quickNote:
-                return 20.0
-            case .shelf, .externalDrive:
+            case .clipboard:
+                return 32.0
+            case .noInternet, .quickReminder, .quickNote, .scribble:
+                return 22.0
+            case .shelf, .externalDrive, .hotspot, .hotspotLowBattery:
                 return 22.0
             case .externalDriveEjected:
                 return 18.0
@@ -122,6 +133,8 @@ struct NotchContainerView: View {
                 return 16.0
             case .download:
                 return 19.0
+            case .nowPlaying:
+                return 32.0
             case .some(let content) where content.isAlert:
                 return 17.0
             default:
@@ -168,6 +181,8 @@ struct NotchContainerView: View {
                 return 16.0
             case .clipboard, .noInternet, .shelf, .externalDrive, .externalDriveEjected, .hotspot:
                 return 16.0
+            case .scribble:
+                return 15.0
             case .timer:
                 return 12.0
             case .timerSetup:
@@ -194,8 +209,12 @@ struct NotchContainerView: View {
             return topCutoutClearance + 6.0
         case .screenshot:
             return topCutoutClearance + 12.0
-        case .clipboard, .noInternet, .shelf, .externalDrive, .externalDriveEjected, .quickNote, .quickReminder:
+        case .clipboard:
+            return topCutoutClearance + 10.0
+        case .noInternet, .shelf, .externalDrive, .externalDriveEjected, .quickNote, .quickReminder, .hotspot, .hotspotLowBattery:
             return topCutoutClearance + 7.0
+        case .scribble:
+            return topCutoutClearance + 6.0
         case .timer, .timerSetup:
             return topCutoutClearance + 9.0
         case .volumeChange, .muted:
@@ -232,6 +251,8 @@ struct NotchContainerView: View {
                 return 16.0
             case .clipboard, .noInternet, .shelf, .externalDrive, .externalDriveEjected, .hotspot:
                 return 16.0
+            case .scribble:
+                return 15.0
             case .timer:
                 return 12.0
             case .timerSetup:
@@ -266,8 +287,10 @@ struct NotchContainerView: View {
             return 24.0
         case .accessibilityPermissionRequired:
             return 16.0
-        case .clipboard, .noInternet, .shelf, .externalDrive, .externalDriveEjected, .hotspot:
+        case .clipboard, .noInternet, .shelf, .externalDrive, .externalDriveEjected, .hotspot, .hotspotLowBattery:
             return 16.0
+        case .scribble:
+            return 15.0
         case .timer:
             return 0.0
         case .emptySquareMenu:
@@ -295,10 +318,17 @@ struct NotchContainerView: View {
             return 36.0
         case .screenshot:
             return 60.0
-        case .clipboard, .noInternet:
+        case .clipboard:
+            // Floating uses 16pt margin on all sides; notched uses 14pt ear + 16pt inner margin = 30pt.
+            // Concentric corner math: 32pt outer corner - 16pt inset = 16pt inner corner radius.
+            return isFloating ? 16.0 : 30.0
+        case .noInternet:
             // 12.0 (top ear radius / straight wall offset) + 15.0 (margin) = 27.0pt.
             // Exactly matches the 15.0pt bottom margin!
             return 27.0
+        case .scribble:
+            // Straight wall offset (topEarRadius) + 15pt margin = perfect 15pt equidistant border.
+            return isFloating ? 15.0 : (topEarRadius + 15.0)
         case .accessibilityPermissionRequired:
             return 22.0
         case .shelf, .externalDrive, .hotspot, .quickNote, .quickReminder, .spotifyAuthorized:
@@ -332,7 +362,7 @@ struct NotchContainerView: View {
             return .top
         case .screenshot:
             return .top
-        case .clipboard, .noInternet, .timer, .timerSetup, .shelf, .hotspot, .onboarding, .quickNote, .quickReminder, .accessibilityPermissionRequired, .spotifyAuthorized, .cameraMirror:
+        case .clipboard, .noInternet, .timer, .timerSetup, .shelf, .hotspot, .onboarding, .quickNote, .quickReminder, .accessibilityPermissionRequired, .spotifyAuthorized, .cameraMirror, .scribble:
             return .top
         case .nowPlaying:
             return .top
@@ -510,16 +540,69 @@ struct NotchContainerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
+    // MARK: - Preserved Clipboard Liquid Glass Shell (Commented out for classic pure-black notch)
+//    private var isClipboardGlassActive: Bool {
+//        guard viewModel.isExpanded, !viewModel.isMenuBarDodging else { return false }
+//        if case .clipboard = viewModel.displayedContent { return true }
+//        return false
+//    }
+//
+//    private var clipboardGlassOverlayStyle: AnyShapeStyle {
+//        if isFloating {
+//            return AnyShapeStyle(
+//                LinearGradient(
+//                    colors: [
+//                        Color.black.opacity(0.22),
+//                        Color.black.opacity(0.32)
+//                    ],
+//                    startPoint: .top,
+//                    endPoint: .bottom
+//                )
+//            )
+//        }
+//
+//        let totalH = max(effectivePillSize.height, 1.0)
+//        let cutStop = min(0.30, max(0.06, topCutoutClearance / totalH))
+//        let fadeStop = min(0.46, cutStop + (24.0 / totalH))
+//
+//        return AnyShapeStyle(
+//            LinearGradient(
+//                stops: [
+//                    .init(color: Color.black.opacity(0.96), location: 0.0),
+//                    .init(color: Color.black.opacity(0.92), location: cutStop),
+//                    .init(color: Color.black.opacity(0.28), location: fadeStop),
+//                    .init(color: Color.black.opacity(0.22), location: 0.72),
+//                    .init(color: Color.black.opacity(0.30), location: 1.0)
+//                ],
+//                startPoint: .top,
+//                endPoint: .bottom
+//            )
+//        )
+//    }
+
     private var mainNotchCard: some View {
         ZStack(alignment: (isFloating && (!viewModel.isExpanded || viewModel.displayedContent == .welcomeGreeting)) ? .center : .top) {
+//            if isClipboardGlassActive {
+//                NotchGlassBackdropView(material: .hudWindow)
+//                    .frame(
+//                        width: effectivePillSize.width,
+//                        height: effectivePillSize.height
+//                    )
+//                    .allowsHitTesting(false)
+//            }
+
             // Pure black Dynamic Notch silhouette sized directly to `pillSize`
             // so the path morphs at a locked 120 FPS without ZStack size jumps.
             if isFloating {
                 DynamicIslandShape(cornerRadius: capsuleCornerRadius)
                     .fill(Color.black)
+                    // Liquid Glass variant (preserved):
+                    // .fill(isClipboardGlassActive ? clipboardGlassOverlayStyle : AnyShapeStyle(Color.black))
                     .overlay(
                         DynamicIslandRimShape(cornerRadius: capsuleCornerRadius)
                             .stroke(rimStrokeColor, lineWidth: 0.85)
+                            // Liquid Glass lineWidth variant (preserved):
+                            // .stroke(rimStrokeColor, lineWidth: isClipboardGlassActive ? 0.95 : 0.85)
                     )
                     .frame(
                         width: effectivePillSize.width,
@@ -527,6 +610,8 @@ struct NotchContainerView: View {
                     )
                     .shadow(
                         color: .black.opacity((viewModel.isExpanded && !viewModel.isMenuBarDodging) ? 0.45 : (viewModel.hasActiveContent ? 0.28 : 0.0)),
+                        // Liquid Glass shadow variant (preserved):
+                        // color: .black.opacity((viewModel.isExpanded && !viewModel.isMenuBarDodging) ? (isClipboardGlassActive ? 0.30 : 0.45) : (viewModel.hasActiveContent ? 0.28 : 0.0)),
                         radius: viewModel.isExpanded ? 16 : (isFloating ? 6 : 8),
                         x: 0,
                         y: viewModel.isExpanded ? 8 : (isFloating ? 2 : 4)
@@ -537,6 +622,8 @@ struct NotchContainerView: View {
                     topEarRadius: topEarRadius
                 )
                 .fill(Color.black)
+                // Liquid Glass variant (preserved):
+                // .fill(isClipboardGlassActive ? clipboardGlassOverlayStyle : AnyShapeStyle(Color.black))
                 .overlay(
                     NotchRimShape(
                         topEarRadius: topEarRadius,
@@ -545,6 +632,8 @@ struct NotchContainerView: View {
                     .stroke(
                         rimStrokeColor,
                         lineWidth: 0.85
+                        // Liquid Glass lineWidth variant (preserved):
+                        // lineWidth: isClipboardGlassActive ? 0.95 : 0.85
                     )
                 )
                 .frame(
@@ -553,6 +642,8 @@ struct NotchContainerView: View {
                 )
                 .shadow(
                     color: .black.opacity((viewModel.isExpanded && (!viewModel.isMenuBarDodging || viewModel.isShowingOnboardingOrGreeting)) ? 0.42 : 0.0),
+                    // Liquid Glass shadow variant (preserved):
+                    // color: .black.opacity((viewModel.isExpanded && (!viewModel.isMenuBarDodging || viewModel.isShowingOnboardingOrGreeting)) ? (isClipboardGlassActive ? 0.28 : 0.42) : 0.0),
                     radius: 12,
                     x: 0,
                     y: 5
@@ -619,12 +710,13 @@ struct NotchContainerView: View {
                 .onEnded { value in
                     guard viewModel.isExpanded else { return }
                     guard !viewModel.isInteractingWithControl && !viewModel.isHoveringSlider else { return }
+                    guard viewModel.canSwipeToSquareMenu || viewModel.displayedContent == .emptySquareMenu else { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
                     if abs(dx) > abs(dy) * 1.35 {
-                        if dx < -48.0 {
-                            viewModel.switchToSquareMenu()
-                        } else if dx > 48.0 {
+                        if dx < -48.0 && viewModel.canSwipeToSquareMenu {
+                            viewModel.switchToSquareMenu(isUserGesture: true)
+                        } else if dx > 48.0 && viewModel.displayedContent == .emptySquareMenu {
                             viewModel.restoreFromSquareMenu()
                         }
                     }
@@ -678,6 +770,10 @@ struct NotchContainerView: View {
             if case .noInternet = viewModel.displayedContent {
                 return Color(red: 0.98, green: 0.58, blue: 0.12).opacity(0.40)
             }
+            // Liquid Glass rim variant (preserved):
+            // if case .clipboard = viewModel.displayedContent {
+            //     return Color.white.opacity(0.28)
+            // }
             return Color.white.opacity(0.14)
         } else if viewModel.hasActiveContent && !viewModel.isCompactWingsSwappingOut {
             if case .timer = viewModel.displayedCompactActivity {
@@ -776,15 +872,29 @@ struct CompactNotchWingsView: View {
                     viewModel.mediaObserver.openActiveMediaApp(for: info)
                 }
 
-        case .download(let item):
-            ZStack {
-                Circle()
-                    .fill(Color.notchBlue.opacity(0.20))
-                    .frame(width: 20, height: 20)
+        case .download(let primary, let all):
+            ZStack(alignment: .bottomTrailing) {
+                ZStack {
+                    Circle()
+                        .fill(Color.notchBlue.opacity(0.20))
+                        .frame(width: 20, height: 20)
 
-                Image(systemName: DownloadProgressView.fileIcon(for: item.filename))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(.notchBlue)
+                    Image(systemName: DownloadProgressView.fileIcon(for: primary.filename))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.notchBlue)
+                }
+
+                if all.count > 1 {
+                    Text("\(all.count)")
+                        .font(.system(size: 6.5, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 2.5)
+                        .padding(.vertical, 0.5)
+                        .background(
+                            Capsule().fill(Color.notchBlue)
+                        )
+                        .offset(x: 3, y: 3)
+                }
             }
 
         case .batteryCharging:
@@ -977,16 +1087,16 @@ struct CompactNotchWingsView: View {
                     viewModel.mediaObserver.openActiveMediaApp(for: info)
                 }
 
-        case .download(let item):
-            if item.totalBytes > 0 {
-                Text("%\(Int(round(item.progress * 100)))")
+        case .download(let primary, _):
+            if primary.totalBytes > 0 {
+                Text("%\(Int(round(primary.progress * 100)))")
                     .font(.system(size: 10, weight: .bold, design: .rounded))
                     .foregroundColor(.notchBlue)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .contentTransition(.numericText())
             } else {
-                Text(DownloadObserver.formatCompactBytes(item.downloadedBytes))
+                Text(DownloadObserver.formatCompactBytes(primary.downloadedBytes))
                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
                     .foregroundColor(.notchBlue)
                     .lineLimit(1)
@@ -1210,3 +1320,33 @@ struct CompactNotchWingsView: View {
         }
     }
 }
+
+// MARK: - Live Behind-Window Liquid Glass Backdrop (NSVisualEffectView — Preserved)
+//
+// private struct NotchGlassBackdropView: NSViewRepresentable {
+//     let material: NSVisualEffectView.Material
+//
+//     func makeNSView(context: Context) -> NSVisualEffectView {
+//         let view = NSVisualEffectView()
+//         view.blendingMode = .behindWindow
+//         view.material = material
+//         view.state = .active
+//         view.appearance = NSAppearance(named: .darkAqua)
+//         view.wantsLayer = true
+//         view.layer?.masksToBounds = true
+//         return view
+//     }
+//
+//     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+//         if nsView.material != material {
+//             nsView.material = material
+//         }
+//         if nsView.blendingMode != .behindWindow {
+//             nsView.blendingMode = .behindWindow
+//         }
+//         if nsView.state != .active {
+//             nsView.state = .active
+//         }
+//         nsView.appearance = NSAppearance(named: .darkAqua)
+//     }
+// }

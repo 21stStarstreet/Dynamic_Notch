@@ -34,6 +34,7 @@ final class ScreenshotObserver: ObservableObject {
     private var eventStream: FSEventStreamRef?
     private var metadataQuery: NSMetadataQuery?
     private var pollTimer: DispatchSourceTimer?
+    private var clipboardPollTimer: DispatchSourceTimer?
     private var workspaceObservers: [NSObjectProtocol] = []
 
     /// Ancestor root directories passed to FSEventStreamCreate (deduplicated to prevent overlapping streams)
@@ -62,10 +63,25 @@ final class ScreenshotObserver: ObservableObject {
     let validExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff"]
     let processingQueue = DispatchQueue(label: "com.dynamicnotch.ssobserver.processing", qos: .userInitiated)
 
-    // Clipboard tracking
-    private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    // Clipboard tracking (exclusively accessed on Main Thread — NSPasteboard is NOT thread-safe)
+    private var lastPasteboardChangeCount: Int = 0
     private var isSelfWritingPasteboard: Bool = false
-    private var lastScreencaptureuiEventTime: Date?
+
+    // Thread-safe tracking for last `screencaptureui` finish timestamp
+    private let screencaptureTimeLock = NSLock()
+    private var _lastScreencaptureuiEventTime: Date?
+    private func recordScreencaptureUIEvent() {
+        screencaptureTimeLock.lock()
+        _lastScreencaptureuiEventTime = Date()
+        screencaptureTimeLock.unlock()
+    }
+    private func isScreencaptureUIRecentlyActive(within interval: TimeInterval) -> Bool {
+        screencaptureTimeLock.lock()
+        let lastTime = _lastScreencaptureuiEventTime
+        screencaptureTimeLock.unlock()
+        guard let lastTime else { return false }
+        return Date().timeIntervalSince(lastTime) <= interval
+    }
 
     // Preference refresh tick counter (0.5s * 6 = 3s)
     private var pollTickCount: Int = 0
@@ -74,6 +90,13 @@ final class ScreenshotObserver: ObservableObject {
 
     init() {
         print("[ScreenshotObserver] 🚀 Başlatılıyor...")
+        if Thread.isMainThread {
+            lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        } else {
+            DispatchQueue.main.sync {
+                lastPasteboardChangeCount = NSPasteboard.general.changeCount
+            }
+        }
         resolveWatchedFolders()
         setupFSEventStream()
         setupWorkspaceAppObserver()
@@ -293,7 +316,7 @@ final class ScreenshotObserver: ObservableObject {
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.apple.screencaptureui" else { return }
             print("[ScreenshotObserver] ⚡️ screencaptureui kapandı! Anlık tarama başlatılıyor...")
-            self?.lastScreencaptureuiEventTime = Date()
+            self?.recordScreencaptureUIEvent()
             self?.scanAllWatchedFolders()
         }
         workspaceObservers.append(termObs)
@@ -306,7 +329,7 @@ final class ScreenshotObserver: ObservableObject {
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.apple.screencaptureui" else { return }
             print("[ScreenshotObserver] ⚡️ screencaptureui pasife geçti! Taranıyor...")
-            self?.lastScreencaptureuiEventTime = Date()
+            self?.recordScreencaptureUIEvent()
             self?.scanAllWatchedFolders()
         }
         workspaceObservers.append(deactObs)
@@ -393,12 +416,12 @@ final class ScreenshotObserver: ObservableObject {
     // MARK: - Tier 3: Smart Polling & Clipboard Check (0.5s)
 
     private func setupPollingTimer() {
+        // Folder mtime & preferences polling stays on background queue
         let timer = DispatchSource.makeTimerSource(queue: processingQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.checkFolderModifications()
-            self.checkClipboardForScreenshot()
 
             self.pollTickCount += 1
             if self.pollTickCount >= 6 {
@@ -408,6 +431,16 @@ final class ScreenshotObserver: ObservableObject {
         }
         timer.resume()
         self.pollTimer = timer
+
+        // NSPasteboard polling MUST run on the Main Thread because AppKit's NSPasteboard
+        // maintains unsynchronized internal caches and is not thread-safe.
+        let pbTimer = DispatchSource.makeTimerSource(queue: .main)
+        pbTimer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        pbTimer.setEventHandler { [weak self] in
+            self?.checkClipboardForScreenshotOnMain()
+        }
+        pbTimer.resume()
+        self.clipboardPollTimer = pbTimer
     }
 
     private func checkFolderModifications() {
@@ -463,7 +496,9 @@ final class ScreenshotObserver: ObservableObject {
 
     // MARK: - Tier 4: Clipboard Screenshot Observer (Cmd+Ctrl+Shift+3/4)
 
-    private func checkClipboardForScreenshot() {
+    private func checkClipboardForScreenshotOnMain() {
+        dispatchPrecondition(condition: .onQueue(.main))
+
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastPasteboardChangeCount else { return }
@@ -471,7 +506,7 @@ final class ScreenshotObserver: ObservableObject {
 
         guard !isSelfWritingPasteboard else { return }
 
-        guard let types = pb.types else { return }
+        guard let types = pb.types, !types.isEmpty else { return }
 
         // 1. Files copied in Finder (Cmd+C on image or any file):
         // NEVER treat file copies as screenshots! They belong in the Clipboard History.
@@ -482,7 +517,10 @@ final class ScreenshotObserver: ObservableObject {
             return
         }
 
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+        let hasURLMetadata = types.contains(.URL) ||
+                             types.contains(NSPasteboard.PasteboardType("public.url"))
+        if hasURLMetadata,
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            urls.contains(where: { $0.isFileURL }) {
             return
         }
@@ -516,12 +554,7 @@ final class ScreenshotObserver: ObservableObject {
         // 5. To be a true screenshot taken to clipboard (Cmd+Ctrl+Shift+3 or Cmd+Ctrl+Shift+4):
         // Either screencaptureui was active in the last 4 seconds,
         // OR the pasteboard contains strictly native screencapture output (typically only public.tiff/png).
-        let screencaptureuiWasRecent = {
-            if let lastTime = lastScreencaptureuiEventTime {
-                return Date().timeIntervalSince(lastTime) <= 4.0
-            }
-            return false
-        }()
+        let screencaptureuiWasRecent = isScreencaptureUIRecentlyActive(within: 4.0)
 
         if !screencaptureuiWasRecent {
             // macOS Cmd+Ctrl+Shift+3 produces only public.tiff / public.png without rich application types
@@ -530,17 +563,38 @@ final class ScreenshotObserver: ObservableObject {
             }
         }
 
-        // Extract image
-        guard let image = NSImage(pasteboard: pb) else { return }
+        // Extract immutable image bytes on Main Thread, then decode/write/thumbnail off Main Thread
+        let pngData = pb.data(forType: .png)
+        let tiffData = (pngData == nil) ? pb.data(forType: .tiff) : nil
+        let fallbackImage: NSImage? = (pngData == nil && tiffData == nil) ? NSImage(pasteboard: pb) : nil
+        guard pngData != nil || tiffData != nil || fallbackImage != nil else { return }
+
+        processingQueue.async { [weak self] in
+            self?.publishClipboardScreenshot(pngData: pngData, tiffData: tiffData, fallbackImage: fallbackImage)
+        }
+    }
+
+    private func publishClipboardScreenshot(pngData: Data?, tiffData: Data?, fallbackImage: NSImage?) {
+        let image: NSImage?
+        if let pngData, let decoded = NSImage(data: pngData) {
+            image = decoded
+        } else if let tiffData, let decoded = NSImage(data: tiffData) {
+            image = decoded
+        } else {
+            image = fallbackImage
+        }
+        guard let image else { return }
 
         // Save a cached copy to temp directory so AirDrop / WhatsApp / Preview have a valid fileURL
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("Screenshot_Clipboard_\(Int(Date().timeIntervalSince1970)).png")
 
-        if let tiff = image.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let pngData = rep.representation(using: .png, properties: [:]) {
+        if let pngData {
             try? pngData.write(to: tempURL)
+        } else if let tiff = tiffData ?? image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let encodedPNG = rep.representation(using: .png, properties: [:]) {
+            try? encodedPNG.write(to: tempURL)
         }
 
         print("[ScreenshotObserver] 📋 Panoya ekran görüntüsü alındı (Gerçek Screenshot kısayolu)!")
@@ -606,6 +660,8 @@ final class ScreenshotObserver: ObservableObject {
         }
         pollTimer?.cancel()
         pollTimer = nil
+        clipboardPollTimer?.cancel()
+        clipboardPollTimer = nil
         metadataQuery?.stop()
         metadataQuery = nil
 
@@ -621,8 +677,7 @@ final class ScreenshotObserver: ObservableObject {
 
     private func isScreenshotFile(url: URL) -> Bool {
         // 1. If screencaptureui was recently active (within 5 seconds), this file was generated by it!
-        if let lastTime = lastScreencaptureuiEventTime,
-           Date().timeIntervalSince(lastTime) <= 5.0 {
+        if isScreencaptureUIRecentlyActive(within: 5.0) {
             return true
         }
 
@@ -790,6 +845,13 @@ final class ScreenshotObserver: ObservableObject {
     }
 
     func shareViaWhatsApp(for item: ScreenshotItem) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.shareViaWhatsApp(for: item)
+            }
+            return
+        }
+
         isSelfWritingPasteboard = true
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -849,6 +911,13 @@ final class ScreenshotObserver: ObservableObject {
     }
 
     func copyToClipboard(for item: ScreenshotItem) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.copyToClipboard(for: item)
+            }
+            return
+        }
+
         isSelfWritingPasteboard = true
         let pb = NSPasteboard.general
         pb.clearContents()

@@ -32,10 +32,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quickNoteHotKeyManager: QuickNoteHotKeyManager?
     private var quickReminderHotKeyManager: QuickReminderHotKeyManager?
     private var spotifyPermissionHotKeyManager: SpotifyPermissionHotKeyManager?
+    private var scribbleHotKeyManager: ScribbleHotKeyManager?
 
     // MARK: - Application Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hydrate and cache presentation settings early for 120 FPS rendering
+        NotchPositionCalculator.refreshCachedSettings()
+
         // Hide from Dock and application switcher; run purely as a menu-bar accessory.
         NSApp.setActivationPolicy(.accessory)
 
@@ -179,6 +183,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             if !NotchOnboardingManager.shared.isOnboardingActive {
                 self?.notchViewModel.toggleSpotifyPermissionDialog()
+            }
+        }
+
+        // Initialize global shortcut manager for Option + Shift + W to open Scribble HUD
+        scribbleHotKeyManager = ScribbleHotKeyManager { [weak self] in
+            NotificationCenter.default.post(
+                name: .notchShortcutTriggered,
+                object: nil,
+                userInfo: ["key": "W", "action": "scribble"]
+            )
+            if !NotchOnboardingManager.shared.isOnboardingActive {
+                self?.notchViewModel.toggleScribble()
             }
         }
 

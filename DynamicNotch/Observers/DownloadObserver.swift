@@ -43,6 +43,9 @@ final class DownloadObserver: ObservableObject {
     /// Tracks byte deltas and timestamps to calculate smooth download speed (EMA)
     private var speedTracker: [String: SpeedSample] = [:]
 
+    /// Tracks exact download start timestamps to guarantee chronological ordering (first started on top)
+    private var fileStartDates: [String: Date] = [:]
+
     private struct SpeedSample {
         var lastBytes: Int64
         var lastTime: Date
@@ -216,6 +219,10 @@ final class DownloadObserver: ObservableObject {
             let activeIDs = Set(items.map { $0.id })
             self.speedTracker = self.speedTracker.filter { activeIDs.contains($0.key) }
             self.knownTotalBytes = self.knownTotalBytes.filter { activeIDs.contains($0.key) }
+            self.fileStartDates = self.fileStartDates.filter { activeIDs.contains($0.key) }
+
+            // Chronological order: The first started download is always at index 0 (top of the list)
+            items.sort { $0.startDate < $1.startDate }
 
             DispatchQueue.main.async {
                 self.activeDownloads = items
@@ -417,6 +424,15 @@ final class DownloadObserver: ObservableObject {
 
         let speed = calculateSpeed(for: bundleURL.path, currentBytes: bytesSoFar)
 
+        let startDate: Date
+        if let cached = fileStartDates[bundleURL.path] {
+            startDate = cached
+        } else {
+            let creation = (try? bundleURL.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date()
+            fileStartDates[bundleURL.path] = creation
+            startDate = creation
+        }
+
         return DownloadItem(
             id: bundleURL.path,
             filename: cleanName,
@@ -424,7 +440,8 @@ final class DownloadObserver: ObservableObject {
             totalBytes: totalBytes,
             downloadedBytes: bytesSoFar,
             speedBytesPerSec: speed,
-            sourceFolderName: folderName
+            sourceFolderName: folderName,
+            startDate: startDate
         )
     }
 
@@ -434,7 +451,7 @@ final class DownloadObserver: ObservableObject {
         let folderName = fileURL.deletingLastPathComponent().lastPathComponent.isEmpty
             ? "Downloads"
             : fileURL.deletingLastPathComponent().lastPathComponent
-        let resourceValues = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .totalFileSizeKey])
+        let resourceValues = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .totalFileSizeKey, .creationDateKey])
         let currentBytes = Int64(resourceValues?.fileSize ?? 0)
 
         // Query real total bytes from browser database (Chromium: Chrome, Arc, Brave, Edge)
@@ -455,6 +472,15 @@ final class DownloadObserver: ObservableObject {
 
         let speed = calculateSpeed(for: fileURL.path, currentBytes: currentBytes)
 
+        let startDate: Date
+        if let cached = fileStartDates[fileURL.path] {
+            startDate = cached
+        } else {
+            let creation = resourceValues?.creationDate ?? Date()
+            fileStartDates[fileURL.path] = creation
+            startDate = creation
+        }
+
         return DownloadItem(
             id: fileURL.path,
             filename: cleanName,
@@ -462,7 +488,8 @@ final class DownloadObserver: ObservableObject {
             totalBytes: totalBytes,
             downloadedBytes: currentBytes,
             speedBytesPerSec: speed,
-            sourceFolderName: folderName
+            sourceFolderName: folderName,
+            startDate: startDate
         )
     }
 
@@ -477,6 +504,7 @@ final class DownloadObserver: ObservableObject {
             observedPeakBytes.removeAll()
             speedTracker.removeAll()
             knownTotalBytes.removeAll()
+            fileStartDates.removeAll()
         }
     }
 }

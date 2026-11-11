@@ -89,6 +89,9 @@ struct SynchronizedLyricsView: View {
                     endPoint: .bottom
                 )
             )
+            .onHover { hovering in
+                NotchViewModel.shared?.setHoveringInteractiveScrollZone(hovering)
+            }
             .onChange(of: viewModel.activeLyricIndex) { _, newIndex in
                 guard autoScrollEnabled, let newIndex else { return }
                 withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {

@@ -195,7 +195,7 @@ final class HotspotManager: ObservableObject {
         var cellularType: String?
     }
 
-    private func getTetherDeviceInfo(from interface: CWInterface) -> TetherDeviceInfo? {
+    nonisolated private func getTetherDeviceInfo(from interface: CWInterface) -> TetherDeviceInfo? {
         var tetherObj: NSObject? = nil
         let candidateSelectors = [
             "lastTetherDeviceJoined",
@@ -247,7 +247,7 @@ final class HotspotManager: ObservableObject {
 
     // MARK: - Hotspot Detection Logic
 
-    private func checkIsPersonalHotspot(interface: CWInterface, ssid: String) -> Bool {
+    nonisolated private func checkIsPersonalHotspot(interface: CWInterface, ssid: String) -> Bool {
         // 1. Direct Apple Vendor Information Element inspection (OUI: 00:17:F2)
         if let cached = interface.cachedScanResults() {
             for network in cached where network.ssid == ssid {
@@ -272,11 +272,11 @@ final class HotspotManager: ObservableObject {
         return false
     }
 
-    private func sanitizeDeviceName(from ssid: String) -> String {
+    nonisolated private func sanitizeDeviceName(from ssid: String) -> String {
         return ssid.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func resolveDeviceBattery(for deviceName: String, interface: CWInterface) -> Int? {
+    nonisolated private func resolveDeviceBattery(for deviceName: String, interface: CWInterface) -> Int? {
         // 1. Direct CoreWLAN CWTetherDevice via lastTetherDeviceJoined
         if let tether = getTetherDeviceInfo(from: interface), let b = tether.batteryLife {
             return b
@@ -302,7 +302,7 @@ final class HotspotManager: ObservableObject {
         return nil
     }
 
-    private func estimateSignalBars(from rssi: Int) -> Int {
+    nonisolated private func estimateSignalBars(from rssi: Int) -> Int {
         if rssi >= -60 { return 4 }
         if rssi >= -70 { return 3 }
         if rssi >= -80 { return 2 }

@@ -25,8 +25,8 @@ struct NotchContentRouter: View {
         case .nowPlaying(let info):
             NowPlayingView(info: info, observer: viewModel.mediaObserver)
 
-        case .download(let item):
-            DownloadProgressView(item: item)
+        case .download(let primary, let all):
+            DownloadProgressView(primary: primary, allDownloads: all)
 
         case .batteryCharging:
             BatteryAlertView(
@@ -178,6 +178,16 @@ struct NotchContentRouter: View {
         case .quickReminderSaved(let title):
             QuickReminderSavedAlertView(
                 title: title,
+                onDismiss: {
+                    viewModel.dismissCurrentAlert()
+                }
+            )
+
+        case .scribble:
+            ScribbleCanvasView(
+                onCommit: { recognizedText in
+                    // Automatically injected via ScribbleTextInjector
+                },
                 onDismiss: {
                     viewModel.dismissCurrentAlert()
                 }
@@ -745,6 +755,36 @@ struct AppleMuteSymbolView: View {
     }
 }
 
+// MARK: - Scribble Symbol View (Dark Glass Monochrome Contrast)
+
+struct AppleScribbleSymbolView: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(white: 0.22),
+                            Color(white: 0.10)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(Color.white.opacity(0.24), lineWidth: 0.5)
+                )
+
+            Image(systemName: "applepencil.and.scribble")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .frame(width: 46, height: 46)
+        .shadow(color: Color.black.opacity(0.18), radius: 2, y: 1)
+    }
+}
+
 // MARK: - Quick Action Symbol Factory
 
 @ViewBuilder
@@ -778,6 +818,8 @@ func quickActionSymbolView(for action: QuickActionType) -> some View {
         AppleLockScreenSymbolView()
     case .mute:
         AppleMuteSymbolView()
+    case .scribble:
+        AppleScribbleSymbolView()
     }
 }
 
@@ -946,7 +988,7 @@ struct CircularActionItemView<SymbolContent: View>: View {
                 startJiggle()
             }
         }
-        .onChange(of: isEditMode) { edit in
+        .onChange(of: isEditMode) { _, edit in
             if edit {
                 startJiggle()
             } else {
@@ -2202,17 +2244,71 @@ final class CameraCaptureManager: NSObject, ObservableObject {
     static let shared = CameraCaptureManager()
 
     let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "com.dynamicnotch.cameraSessionQueue", qos: .userInitiated)
+    private var currentInput: AVCaptureDeviceInput?
+
     @Published var isRunning = false
     @Published var hasPermission = false
     @Published var permissionDenied = false
+    @Published var sessionRunID = UUID()
 
-    private var isConfigured = false
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(sessionRuntimeError(_:)),
+            name: .AVCaptureSessionRuntimeError,
+            object: session
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(sessionWasInterrupted(_:)),
+            name: .AVCaptureSessionWasInterrupted,
+            object: session
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(sessionInterruptionEnded(_:)),
+            name: .AVCaptureSessionInterruptionEnded,
+            object: session
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func sessionRuntimeError(_ notification: Notification) {
+        if let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError {
+            print("[CameraCaptureManager] Capture session runtime error: \(error.localizedDescription)")
+        }
+        startSession()
+    }
+
+    @objc private func sessionWasInterrupted(_ notification: Notification) {
+        print("[CameraCaptureManager] Camera session was interrupted")
+    }
+
+    @objc private func sessionInterruptionEnded(_ notification: Notification) {
+        print("[CameraCaptureManager] Camera session interruption ended")
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.session.isRunning {
+                self.session.startRunning()
+                DispatchQueue.main.async {
+                    self.isRunning = self.session.isRunning
+                }
+            }
+        }
+    }
 
     func checkPermissionAndStart() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            hasPermission = true
-            permissionDenied = false
+            DispatchQueue.main.async {
+                self.hasPermission = true
+                self.permissionDenied = false
+            }
             startSession()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
@@ -2225,64 +2321,98 @@ final class CameraCaptureManager: NSObject, ObservableObject {
                 }
             }
         case .denied, .restricted:
-            hasPermission = false
-            permissionDenied = true
+            DispatchQueue.main.async {
+                self.hasPermission = false
+                self.permissionDenied = true
+                self.isRunning = false
+            }
         @unknown default:
-            permissionDenied = true
-        }
-    }
-
-    private func configureSession() {
-        guard !isConfigured else { return }
-        session.beginConfiguration()
-        if session.canSetSessionPreset(.high) {
-            session.sessionPreset = .high
-        } else {
-            session.sessionPreset = .medium
-        }
-
-        let discoverySession = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera],
-            mediaType: .video,
-            position: .front
-        )
-
-        let device = discoverySession.devices.first ?? AVCaptureDevice.default(for: .video)
-
-        if let device = device {
-            do {
-                let input = try AVCaptureDeviceInput(device: device)
-                if session.canAddInput(input) {
-                    session.addInput(input)
-                }
-            } catch {
-                print("[CameraCaptureManager] Unable to add video input: \(error)")
+            DispatchQueue.main.async {
+                self.permissionDenied = true
+                self.isRunning = false
             }
         }
-
-        session.commitConfiguration()
-        isConfigured = true
     }
 
     func startSession() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        sessionQueue.async { [weak self] in
             guard let self = self else { return }
-            self.configureSession()
+
+            self.session.beginConfiguration()
+            if self.session.canSetSessionPreset(.high) {
+                self.session.sessionPreset = .high
+            } else {
+                self.session.sessionPreset = .medium
+            }
+
+            // Always tear down existing inputs before establishing a fresh hardware stream on macOS
+            for input in self.session.inputs {
+                self.session.removeInput(input)
+            }
+            self.currentInput = nil
+
+            let deviceTypes: [AVCaptureDevice.DeviceType]
+            if #available(macOS 14.0, *) {
+                deviceTypes = [.builtInWideAngleCamera, .continuityCamera, .external]
+            } else {
+                deviceTypes = [.builtInWideAngleCamera, .externalUnknown]
+            }
+
+            let discoverySession = AVCaptureDevice.DiscoverySession(
+                deviceTypes: deviceTypes,
+                mediaType: .video,
+                position: .unspecified
+            )
+
+            let device = discoverySession.devices.first(where: { $0.position == .front })
+                ?? discoverySession.devices.first(where: { $0.deviceType == .builtInWideAngleCamera })
+                ?? discoverySession.devices.first
+                ?? AVCaptureDevice.default(for: .video)
+
+            if let device = device {
+                do {
+                    let input = try AVCaptureDeviceInput(device: device)
+                    if self.session.canAddInput(input) {
+                        self.session.addInput(input)
+                        self.currentInput = input
+                    }
+                } catch {
+                    print("[CameraCaptureManager] Unable to add video input: \(error)")
+                }
+            }
+
+            self.session.commitConfiguration()
+
             if !self.session.isRunning {
                 self.session.startRunning()
             }
+
+            let running = self.session.isRunning
             DispatchQueue.main.async {
-                self.isRunning = true
+                self.sessionRunID = UUID()
+                self.isRunning = running
             }
         }
     }
 
     func stopSession() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.main.async {
+            self.isRunning = false
+        }
+
+        sessionQueue.async { [weak self] in
             guard let self = self else { return }
             if self.session.isRunning {
                 self.session.stopRunning()
             }
+
+            self.session.beginConfiguration()
+            for input in self.session.inputs {
+                self.session.removeInput(input)
+            }
+            self.currentInput = nil
+            self.session.commitConfiguration()
+
             DispatchQueue.main.async {
                 self.isRunning = false
             }
@@ -2291,36 +2421,72 @@ final class CameraCaptureManager: NSObject, ObservableObject {
 }
 
 final class CameraVideoNSView: NSView {
+    var previewLayer: AVCaptureVideoPreviewLayer?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+    }
+
     override func layout() {
         super.layout()
-        layer?.frame = bounds
-        layer?.sublayers?.forEach { $0.frame = bounds }
+        if let previewLayer = previewLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previewLayer.frame = bounds
+            CATransaction.commit()
+        }
     }
 }
 
 struct CameraPreviewLayerView: NSViewRepresentable {
     let session: AVCaptureSession
 
-    func makeNSView(context: Context) -> NSView {
+    func makeNSView(context: Context) -> CameraVideoNSView {
         let view = CameraVideoNSView()
         view.wantsLayer = true
 
         let previewLayer = AVCaptureVideoPreviewLayer(session: session)
         previewLayer.videoGravity = .resizeAspectFill
-        if let connection = previewLayer.connection, connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = true
+        previewLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        if let connection = previewLayer.connection {
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = true
+            }
+            connection.isEnabled = true
         }
-        view.layer = previewLayer
+
+        view.layer?.addSublayer(previewLayer)
+        view.previewLayer = previewLayer
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if let previewLayer = nsView.layer as? AVCaptureVideoPreviewLayer {
+    func updateNSView(_ nsView: CameraVideoNSView, context: Context) {
+        if let previewLayer = nsView.previewLayer {
+            if previewLayer.session != session {
+                previewLayer.session = session
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             previewLayer.frame = nsView.bounds
-            if let connection = previewLayer.connection, connection.isVideoMirroringSupported {
-                connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = true
+            CATransaction.commit()
+
+            if let connection = previewLayer.connection {
+                if connection.isVideoMirroringSupported {
+                    connection.automaticallyAdjustsVideoMirroring = false
+                    connection.isVideoMirrored = true
+                }
+                if !connection.isEnabled {
+                    connection.isEnabled = true
+                }
             }
         }
     }
@@ -2423,6 +2589,7 @@ struct CameraMirrorView: View {
                     .padding(16)
                 } else if cameraManager.isRunning {
                     CameraPreviewLayerView(session: cameraManager.session)
+                        .id(cameraManager.sessionRunID)
                         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 } else {
                     VStack(spacing: 8) {

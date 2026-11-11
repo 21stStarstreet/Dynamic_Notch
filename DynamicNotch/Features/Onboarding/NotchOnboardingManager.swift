@@ -74,7 +74,9 @@ final class NotchOnboardingManager: ObservableObject {
         case .shortcuts:
             show(step: .permissions)
         case .permissions:
-            show(step: .support)
+            // Projeyi githubda yıldızlama kısmını kodları silmeden atlamak için:
+            // show(step: .support)
+            show(step: .community)
         case .support:
             show(step: .community)
         case .community:

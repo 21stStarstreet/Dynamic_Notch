@@ -86,7 +86,7 @@ struct SatelliteOrbView: View {
                 }
             }
 
-        case .download(let item):
+        case .download(let item, _):
             ZStack {
                 Circle()
                     .stroke(Color.notchBlue.opacity(0.22), lineWidth: 1.8)

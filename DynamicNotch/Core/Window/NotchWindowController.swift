@@ -808,6 +808,27 @@ final class NotchWindowController: NSObject {
         guard pendingScreenCandidate == nil, !isTransferringScreen else { return }
         evaluateMouseHover()
 
+        if event.type == .leftMouseDown {
+            if let vm = viewModel, vm.isExpanded && !vm.isShowingOnboardingOrGreeting {
+                // Interactive utility cards exemption: Clicking outside into another window or document
+                // (e.g. copying text in Safari, browsing files) must NEVER dismiss or collapse interactive utility panels.
+                if vm.isInteractiveActionCardActive || vm.isClipboardActive {
+                    return
+                }
+
+                if !vm.isInteractingWithControl && !vm.isHoveringSlider {
+                    let mouseLoc = NSEvent.mouseLocation
+                    let screen = ScreenHelper.targetScreen
+                    let clickHitRect = effectiveClickHitRect(for: screen)
+                    if !clickHitRect.contains(mouseLoc) {
+                        vm.isExplicitUtilitySession = false
+                        vm.collapseToIdleOrCompact()
+                        return
+                    }
+                }
+            }
+        }
+
         if event.type == .leftMouseUp {
             if let vm = viewModel, vm.isInteractingWithControl {
                 vm.isInteractingWithControl = false
@@ -1023,12 +1044,12 @@ final class NotchWindowController: NSObject {
             return
         }
 
-        // Dedicated 3-finger system swipe gesture always works unless actively scrubbing
+        // Dedicated 3-finger system swipe gesture always works unless actively scrubbing or inside an interactive card
         if event.type == .swipe {
             guard !vm.isInteractingWithControl && !vm.isHoveringSlider else { return }
-            if event.deltaX < 0 {
-                vm.switchToSquareMenu()
-            } else if event.deltaX > 0 {
+            if event.deltaX < 0 && vm.canSwipeToSquareMenu {
+                vm.switchToSquareMenu(isUserGesture: true)
+            } else if event.deltaX > 0 && vm.displayedContent == .emptySquareMenu {
                 vm.restoreFromSquareMenu()
             }
             return
@@ -1044,7 +1065,17 @@ final class NotchWindowController: NSObject {
             return
         }
 
-        // 2. Check if the cursor is directly over an active horizontal scroll view (e.g. Clipboard carousel, Shelf strip)
+        // 2. SHIELD ALL INTERACTIVE UTILITY CARDS & ACTIVE CANVAS/SCROLL VIEWS:
+        // Dedicated interactive utility cards (Clipboard, Scribble, Shelf, Notes, Reminders, Drives, etc.)
+        // require focused interaction and must NEVER be interrupted by accidental swipe/scroll navigation!
+        guard vm.canSwipeToSquareMenu || vm.displayedContent == .emptySquareMenu else {
+            accumulatedScrollX = 0.0
+            accumulatedScrollY = 0.0
+            isHorizontalSwipeTriggered = false
+            return
+        }
+
+        // 3. Check if the cursor is directly over an active horizontal scroll view (e.g. Clipboard carousel, Shelf strip)
         // If so, the scroll wheel event belongs entirely to the scroll view, NOT to the card navigation!
         let loc = effectiveLocationInWindow(for: event)
         if isCursorOverScrollableContent(at: loc, isHorizontal: true) {
@@ -1082,10 +1113,10 @@ final class NotchWindowController: NSObject {
                 let isLeftSwipe = event.isDirectionInvertedFromDevice ? (accumulatedScrollX < 0) : (accumulatedScrollX > 0)
                 let isRightSwipe = event.isDirectionInvertedFromDevice ? (accumulatedScrollX > 0) : (accumulatedScrollX < 0)
 
-                if isLeftSwipe {
+                if isLeftSwipe && vm.canSwipeToSquareMenu {
                     isHorizontalSwipeTriggered = true
-                    vm.switchToSquareMenu()
-                } else if isRightSwipe {
+                    vm.switchToSquareMenu(isUserGesture: true)
+                } else if isRightSwipe && vm.displayedContent == .emptySquareMenu {
                     isHorizontalSwipeTriggered = true
                     vm.restoreFromSquareMenu()
                 }
@@ -1118,25 +1149,27 @@ final class NotchWindowController: NSObject {
         let mouseLoc = NSEvent.mouseLocation
 
         if NotchPositionCalculator.isFloatingCapsule(for: screen) {
-            let compactFrame = NotchPositionCalculator.compactFrame(for: screen)
-                .insetBy(dx: -12, dy: -6)
-            return compactFrame.contains(mouseLoc)
+            let frame = isInteractive
+                ? NotchPositionCalculator.compactFrame(for: screen)
+                : NotchPositionCalculator.hiddenFrame(for: screen)
+            return frame.insetBy(dx: -2, dy: -2).contains(mouseLoc)
         }
 
-        // 1. Check compact frame with comfortable margin (covers physical cutout and compact wings)
-        let compactFrame = NotchPositionCalculator.compactFrame(for: screen)
-            .insetBy(dx: -12, dy: -6)
-        if compactFrame.contains(mouseLoc) {
-            return true
+        // 1. Check compact frame directly with 2pt border touch allowance
+        if isInteractive {
+            let compactFrame = NotchPositionCalculator.compactFrame(for: screen)
+            if compactFrame.insetBy(dx: -2, dy: -2).contains(mouseLoc) {
+                return true
+            }
         }
 
         // 2. Direct physical cutout bounds check (top of the screen, horizontally centered)
-        let cutoutW = NotchPositionCalculator.notchBaseWidth(for: screen) + 20.0
-        let cutoutH = NotchPositionCalculator.effectiveNotchHeight(for: screen) + 8.0
+        let cutoutW = NotchPositionCalculator.notchBaseWidth(for: screen)
+        let cutoutH = NotchPositionCalculator.effectiveNotchHeight(for: screen)
         let cutoutX = (screen.frame.width - cutoutW) / 2.0 + screen.frame.origin.x
         let cutoutY = screen.frame.maxY - cutoutH
         let cutoutRect = NSRect(x: cutoutX, y: cutoutY, width: cutoutW, height: cutoutH)
-        return cutoutRect.contains(mouseLoc)
+        return cutoutRect.insetBy(dx: -2, dy: -2).contains(mouseLoc)
     }
 
     /// Computes the exact screen bounding rect for hit-testing and outside-click dismissal,
@@ -1156,13 +1189,16 @@ final class NotchWindowController: NSObject {
             size: effectiveSize,
             screen: screen
         )
-        var clickHitRect = pillScreenRect.insetBy(dx: -18, dy: -18)
+        // Küçültülmüş (compact) modda: tam sınır (sınır çizgisi kalınlığı için 2pt pay), imleç sınıra değer değmez büyüme tetiklenir.
+        // Genişletilmiş (expanded) modda: kenarlardaki kontrollerde tıklama stabilitesi için hafif güvenlik payı (10pt).
+        var clickHitRect = isWindowExpanded ? pillScreenRect.insetBy(dx: -10, dy: -10) : pillScreenRect.insetBy(dx: -2, dy: -2)
         if viewModel?.hasSecondaryLiveActivity == true {
-            clickHitRect.size.width += (SatelliteOrbView.diameter + 18.0)
+            clickHitRect.size.width += (SatelliteOrbView.diameter + (isWindowExpanded ? 10.0 : NotchPositionCalculator.orbGap))
         }
         if viewModel?.hasLeftSatelliteOrb == true {
-            clickHitRect.origin.x -= (SatelliteOrbView.diameter + 18.0)
-            clickHitRect.size.width += (SatelliteOrbView.diameter + 18.0)
+            let offset = SatelliteOrbView.diameter + (isWindowExpanded ? 10.0 : NotchPositionCalculator.orbGap)
+            clickHitRect.origin.x -= offset
+            clickHitRect.size.width += offset
         }
         return clickHitRect
     }
@@ -1213,8 +1249,8 @@ final class NotchWindowController: NSObject {
         }
         let screen = ScreenHelper.targetScreen
 
-        // Keep hover and hit-testing active while the user is dragging (e.g. volume slider or satellite orb)
-        if isMouseInside && (NSEvent.pressedMouseButtons & 1) != 0 {
+        // Keep hover and hit-testing active while the user is dragging or interacting with controls (e.g. scribble canvas, volume slider, satellite orb)
+        if (NSEvent.pressedMouseButtons & 1) != 0 || viewModel?.isInteractingWithControl == true {
             let mouseLoc = NSEvent.mouseLocation
             let clickHitRect = effectiveClickHitRect(for: screen)
             if clickHitRect.insetBy(dx: -40, dy: -40).contains(mouseLoc) {
@@ -1297,15 +1333,15 @@ final class NotchWindowController: NSObject {
                     isOverSystemMenuBar = false
                 } else {
                     // In compact mode: wings sit at menu bar height beside the camera cutout.
-                    // Any cursor movement at menu bar height outside the physical camera cutout
+                    // Any cursor movement at menu bar height outside the compact frame (wings + notch)
                     // must dodge so system menu bar items remain clickable.
-                    let notchBaseW   = NotchPositionCalculator.notchBaseWidth(for: screen)
+                    let compactW     = NotchPositionCalculator.compactFrame(for: screen).width
                     let notchCenterX = screen.frame.midX + screen.frame.origin.x
-                    let dodgeLeft    = notchCenterX - notchBaseW / 2.0 - 8.0
-                    let dodgeRight   = notchCenterX + notchBaseW / 2.0 + 8.0
+                    let dodgeLeft    = notchCenterX - (compactW / 2.0) - 4.0
+                    let dodgeRight   = notchCenterX + (compactW / 2.0) + 4.0
 
-                    let isOutsideLeft  = mouseLoc.x < (dodgeLeft  - 4.0)
-                    let isOutsideRight = mouseLoc.x > (dodgeRight + 4.0)
+                    let isOutsideLeft  = mouseLoc.x < dodgeLeft
+                    let isOutsideRight = mouseLoc.x > dodgeRight
                     isOverSystemMenuBar = isAtTopMenuBarHeight && (isOutsideLeft || isOutsideRight)
                 }
 
@@ -1328,7 +1364,8 @@ final class NotchWindowController: NSObject {
             viewModel?.setMenuBarDodging(false)
         }
 
-        guard hoverInside != isMouseInside else {
+        let shouldNotify = (hoverInside != isMouseInside) || (hoverInside != (viewModel?.isHovered ?? false))
+        guard shouldNotify else {
             if hoverInside { hasEnteredInteractiveCard = true }
             if viewModel?.isExpanded == true {
                 startExpandedWatchdog()
@@ -1355,12 +1392,22 @@ final class NotchWindowController: NSObject {
                     self.stopExpandedWatchdog()
                     return
                 }
-                // Persistent interactive action cards (Clipboard, Shelf, Timer Setup, Camera Mirror,
-                // Quick Actions menu, Notes...) follow a dedicated fallback policy: if the regular
-                // hover-exit path never fired (e.g. cards opened by shortcut while the cursor was elsewhere,
-                // or dropped global mouse events), collapse once the cursor has stayed outside long enough.
+
+                // If user is actively typing, drawing, or interacting with a slider, suppress watchdog collapse
+                if vm.shouldSuppressAutoCollapse {
+                    self.interactiveOutsideSince = nil
+                    return
+                }
+
+                // Interactive action cards (Clipboard, Shelf, Calendar, Drives, Hotspot, Mirror, etc.)
+                // manage their own graceful idle dismissal and user interaction lifecycle in NotchViewModel
                 if vm.isInteractiveActionCardActive {
-                    self.evaluateInteractiveCardFallback(vm: vm)
+                    self.interactiveOutsideSince = nil
+                    return
+                }
+
+                if vm.displayedContent == .emptySquareMenu {
+                    self.evaluateSquareMenuFallback(vm: vm)
                     return
                 }
                 self.interactiveOutsideSince = nil
@@ -1426,9 +1473,8 @@ final class NotchWindowController: NSObject {
         window?.isKeyWindow == true
     }
 
-    /// Fallback auto-collapse for interactive action cards. Never fires during onboarding,
-    /// typing sessions, drags, Mission Control, screen hand-offs or transition grace periods.
-    private func evaluateInteractiveCardFallback(vm: NotchViewModel) {
+    /// Fallback auto-collapse for Quick Action radial menu (emptySquareMenu) when cursor leaves the dial.
+    private func evaluateSquareMenuFallback(vm: NotchViewModel) {
         guard !isTransferringScreen,
               pendingScreenCandidate == nil,
               !isMissionControlActive(),
@@ -1443,7 +1489,6 @@ final class NotchWindowController: NSObject {
         let mouseLoc = NSEvent.mouseLocation
         let screen = ScreenHelper.targetScreen
         if effectiveClickHitRect(for: screen).contains(mouseLoc) {
-            hasEnteredInteractiveCard = true
             interactiveOutsideSince = nil
             return
         }
@@ -1453,14 +1498,14 @@ final class NotchWindowController: NSObject {
             interactiveOutsideSince = now
             return
         }
-        // Cursor visited the card and left -> short delay. Never visited -> generous delay.
-        let required: TimeInterval = hasEnteredInteractiveCard ? 0.6 : 3.5
-        if now.timeIntervalSince(since) >= required {
+        if now.timeIntervalSince(since) >= 0.6 {
             interactiveOutsideSince = nil
             isMouseInside = false
             hoverRetentionSize = .zero
+            transitionGraceDeadline = .distantPast
             window.ignoresMouseEvents = true
             vm.collapseToIdleOrCompact()
+            stopExpandedWatchdog()
         }
     }
 
@@ -1514,8 +1559,16 @@ final class NotchWindowController: NSObject {
         isInteractive    = true
         isWindowExpanded = true
         activePillSize   = size
+        let screen = ScreenHelper.targetScreen
+        let mouseLoc = NSEvent.mouseLocation
+        let clickHitRect = effectiveClickHitRect(for: screen)
+        let isInside = clickHitRect.contains(mouseLoc)
+        hasEnteredInteractiveCard = isInside
+        isMouseInside = isInside
+        if isInside {
+            window.ignoresMouseEvents = false
+        }
         startExpandedWatchdog()
-        evaluateMouseHover()
         completion?()
     }
 
@@ -1534,6 +1587,7 @@ final class NotchWindowController: NSObject {
         hoverRetentionSize = .zero
         isInteractive      = true
         isWindowExpanded   = false
+        isMouseInside      = false
         activePillSize     = NotchPositionCalculator.compactFrame(for: screen).size
         evaluateMouseHover()
         completion?()
@@ -1760,6 +1814,7 @@ final class NotchWindowController: NSObject {
     }
 
     @objc func screenParametersChanged() {
+        NotchPositionCalculator.refreshCachedSettings()
         ScreenHelper.refreshTargetScreen()
         let screen = ScreenHelper.targetScreen
         let canvasFrame = NotchPositionCalculator.fixedCanvasFrame(for: screen)

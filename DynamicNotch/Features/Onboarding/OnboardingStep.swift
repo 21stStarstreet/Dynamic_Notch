@@ -13,6 +13,11 @@ enum OnboardingStep: Int, CaseIterable, Equatable {
     case support = 4
     case community = 5
 
+    // GitHub yıldızlama adımının penceresinin açılmasını engellemek amacıyla akıştan çıkarıldı (kodlar silinmeden)
+    static var allCases: [OnboardingStep] {
+        [.welcome, .shortcuts, .permissions, /* .support, */ .community]
+    }
+
     var stepIndex: Int { rawValue }
     var totalSteps: Int { Self.allCases.count }
 
@@ -83,7 +88,7 @@ enum OnboardingStep: Int, CaseIterable, Equatable {
         case .support:
             return URL(string: "https://github.com/jackson-storm/DynamicNotch")
         case .community:
-            return URL(string: "https://t.me/Dynamic_Notch")
+            return URL(string: "https://t.me/+PvMtdPo-lZM2YTM0")
         }
     }
 

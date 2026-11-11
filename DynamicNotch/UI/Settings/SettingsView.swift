@@ -115,6 +115,7 @@ struct SettingsView: View {
                     Text("Fiziksel Çentik (Physical Notch)").tag("physicalNotch")
                 }
                 .onChange(of: notchPresentationMode) { _, _ in
+                    NotchPositionCalculator.refreshCachedSettings()
                     NotificationCenter.default.post(name: .notchPresentationModeChanged, object: nil)
                 }
 
@@ -124,6 +125,7 @@ struct SettingsView: View {
                         Text("Ekranın En Üstünde (10pt Boşluk)").tag("screenTop")
                     }
                     .onChange(of: floatingIslandPosition) { _, _ in
+                        NotchPositionCalculator.refreshCachedSettings()
                         NotificationCenter.default.post(name: .notchPresentationModeChanged, object: nil)
                     }
 

@@ -1,6 +1,6 @@
 name: DynamicNotch
 options:
-  bundleIdPrefix: com.local
+  bundleIdPrefix: com.nutreon
   deploymentTarget:
     macOS: "14.0"
   xcodeVersion: "15.0"
@@ -43,7 +43,7 @@ targets:
         com.apple.security.automation.apple-events: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.local.dynamicnotch
+        PRODUCT_BUNDLE_IDENTIFIER: com.nutreon.dynamicnotch
         PRODUCT_NAME: DynamicNotch
         INFOPLIST_FILE: DynamicNotch/Info.plist
         GENERATE_INFOPLIST_FILE: NO

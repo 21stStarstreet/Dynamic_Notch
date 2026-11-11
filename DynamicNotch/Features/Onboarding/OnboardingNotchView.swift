@@ -207,7 +207,9 @@ struct OnboardingNotchView: View {
             case .shortcuts:
                 onStepChange(.permissions)
             case .permissions:
-                onStepChange(.support)
+                // Projeyi githubda yıldızlama kısmını kodları silmeden atlamak için:
+                // onStepChange(.support)
+                onStepChange(.community)
             case .support:
                 onStepChange(.community)
             case .community:

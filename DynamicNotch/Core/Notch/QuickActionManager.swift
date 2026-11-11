@@ -27,6 +27,7 @@ enum QuickActionType: String, CaseIterable, Identifiable, Codable {
     case calendar = "calendar"
     case lockScreen = "lockScreen"
     case mute = "mute"
+    case scribble = "scribble"
 
     var id: String { rawValue }
 
@@ -46,6 +47,7 @@ enum QuickActionType: String, CaseIterable, Identifiable, Codable {
         case .calendar: return "Takvim"
         case .lockScreen: return "Ekranı Kilitle"
         case .mute: return "Sessize Al"
+        case .scribble: return "Scribble"
         }
     }
 
@@ -65,12 +67,13 @@ enum QuickActionType: String, CaseIterable, Identifiable, Codable {
         case .calendar: return "Etkinlikler & Takvim"
         case .lockScreen: return "macOS Ekranını Kilitle"
         case .mute: return "Sesi Aç / Kapat"
+        case .scribble: return "El Yazısı & Sembol Yazıcı (⌥⇧W)"
         }
     }
 
     var category: String {
         switch self {
-        case .notes, .reminders, .clipboard, .calendar:
+        case .notes, .reminders, .clipboard, .calendar, .scribble:
             return "Üretkenlik"
         case .timer, .mirror, .screenshotOCR, .shelf:
             return "Araçlar"
@@ -223,6 +226,9 @@ final class QuickActionManager: ObservableObject {
 
         case .mute:
             viewModel.toggleMuteFromHUD()
+
+        case .scribble:
+            viewModel.toggleScribble()
         }
     }
 
