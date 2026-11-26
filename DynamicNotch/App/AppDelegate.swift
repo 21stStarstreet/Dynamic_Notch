@@ -31,7 +31,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotspotHotKeyManager: HotspotHotKeyManager?
     private var quickNoteHotKeyManager: QuickNoteHotKeyManager?
     private var quickReminderHotKeyManager: QuickReminderHotKeyManager?
-    private var spotifyPermissionHotKeyManager: SpotifyPermissionHotKeyManager?
     private var scribbleHotKeyManager: ScribbleHotKeyManager?
 
     // MARK: - Application Lifecycle
@@ -174,18 +173,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Initialize global test shortcut manager for Option + Shift + S to test Spotify Permission Dialog
-        spotifyPermissionHotKeyManager = SpotifyPermissionHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "S", "action": "spotifyPermission"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleSpotifyPermissionDialog()
-            }
-        }
-
         // Initialize global shortcut manager for Option + Shift + W to open Scribble HUD
         scribbleHotKeyManager = ScribbleHotKeyManager { [weak self] in
             NotificationCenter.default.post(
@@ -318,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addMenuItem(to: testMenu, title: "🔴 Ekran Kaydı Başlat / Bitir (Canlı Aktivite)", action: #selector(testScreenRecordingToggle))
         addMenuItem(to: testMenu, title: "📝 Hızlı Not Ekleme Kartı (⌥⇧N)", action: #selector(openQuickNote))
         addMenuItem(to: testMenu, title: "✅ Hızlı Anımsatıcı Ekleme Kartı (⌥⇧R)", action: #selector(openQuickReminder))
-        addMenuItem(to: testMenu, title: "🎵 Spotify Erişim İzni Dialogu (⌥⇧S)", action: #selector(testSpotifyPermission))
+        addMenuItem(to: testMenu, title: "🎵 Spotify Erişim İzni Dialogu", action: #selector(testSpotifyPermission))
         addMenuItem(to: testMenu, title: "✨ Karşılama Ekranı (Onboarding)", action: #selector(showOnboarding))
         testMenu.addItem(.separator())
         addMenuItem(to: testMenu, title: "⏹ Notch'u Sıfırla (Kapat)", action: #selector(testDismiss))

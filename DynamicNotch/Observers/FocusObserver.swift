@@ -14,6 +14,8 @@
 //    synthetic `false` when unreadable, preventing false deactivation events.
 
 import Foundation
+import AppKit
+import ApplicationServices
 import Combine
 import notify
 
@@ -34,14 +36,13 @@ final class FocusObserver: ObservableObject {
     // MARK: - Init / Deinit
 
     init() {
-        // Seed initial state only if Assertions.json is readable; otherwise keep `nil`
-        // so the first explicit enable OR disable transition is always captured.
-        if let initial = readFocusStateFromAssertionsDB() {
+        // Seed initial state from Assertions.json (if readable) or ControlCenter's read-only extras bar.
+        if let initial = readCurrentSystemFocusState() {
             lastKnownFocusState = initial
             isFocusActive = initial
-            registerDarwinNotifications()
         }
 
+        registerDarwinNotifications()
         registerDistributedNotifications()
     }
 
@@ -82,7 +83,7 @@ final class FocusObserver: ObservableObject {
         publishExplicitState(false)
     }
 
-    // MARK: - 2. Darwin Notifications (Active only when Assertions DB is accessible)
+    // MARK: - 2. Darwin Notifications
 
     private func registerDarwinNotifications() {
         let names = [
@@ -93,8 +94,11 @@ final class FocusObserver: ObservableObject {
         for name in names {
             var token: Int32 = 0
             let status = notify_register_dispatch(name, &token, DispatchQueue.main) { [weak self] _ in
-                guard let self, let state = self.readFocusStateFromAssertionsDB() else { return }
-                self.publishExplicitState(state)
+                guard let self else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    guard let self, let state = self.readCurrentSystemFocusState() else { return }
+                    self.publishExplicitState(state)
+                }
             }
             if status == NOTIFY_STATUS_OK {
                 darwinTokens.append(token)
@@ -112,6 +116,86 @@ final class FocusObserver: ObservableObject {
             self.isFocusActive       = newState
             self.focusChangeEvent    = newState
         }
+    }
+
+    /// Refreshes Focus UI state after an interactive toggle using system state readers,
+    /// falling back to `!previousState` if no authoritative reader returns a state.
+    func refreshStateAfterToggle(fallbackToggleFrom previousState: Bool, emitAlert: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let resolvedState = self.readCurrentSystemFocusState() ?? !previousState
+            guard self.lastKnownFocusState != resolvedState || self.isFocusActive != resolvedState else { return }
+            self.lastKnownFocusState = resolvedState
+            self.isFocusActive       = resolvedState
+            if emitAlert {
+                self.focusChangeEvent = resolvedState
+            }
+        }
+    }
+
+    // MARK: - Authoritative & Read-Only System State Readers
+
+    private func readCurrentSystemFocusState() -> Bool? {
+        if let assertionsState = readFocusStateFromAssertionsDB() {
+            return assertionsState
+        }
+        return readFocusStateFromMenuBarExtra()
+    }
+
+    /// Strictly read-only AX inspection of ControlCenter's menu bar extras; never clicks or opens windows.
+    private func readFocusStateFromMenuBarExtra() -> Bool? {
+        guard AXIsProcessTrusted(),
+              let ccApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first else {
+            return nil
+        }
+
+        let appElement = AXUIElementCreateApplication(ccApp.processIdentifier)
+        var extrasRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
+              let extrasRef,
+              CFGetTypeID(extrasRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+
+        let extrasBar = extrasRef as! AXUIElement
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement],
+              !children.isEmpty else {
+            return nil
+        }
+
+        for item in children {
+            var idRef: CFTypeRef?
+            let identifier: String
+            if AXUIElementCopyAttributeValue(item, kAXIdentifierAttribute as CFString, &idRef) == .success,
+               let idStr = idRef as? String {
+                identifier = idStr.lowercased()
+            } else {
+                identifier = ""
+            }
+
+            guard identifier.contains("focusmode") else { continue }
+
+            var valueRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(item, kAXValueAttribute as CFString, &valueRef) == .success,
+               let number = valueRef as? NSNumber {
+                return number.intValue != 0
+            }
+
+            for attr in [kAXDescriptionAttribute, kAXTitleAttribute] {
+                var textRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(item, attr as CFString, &textRef) == .success,
+                   let text = (textRef as? String)?.lowercased(),
+                   text.contains("off") || text.contains("kapalı") {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
     }
 
     // MARK: - Optional Assertions DB Reader

@@ -43,12 +43,17 @@ final class ClockTimerMonitor: ClockTimerMonitoring {
     private var fileDescriptor: CInt = -1
     private var fileMonitor: DispatchSourceFileSystemObject?
     private var preferencesPollingTimer: DispatchSourceTimer?
+    private var currentPreferencesPollInterval: TimeInterval = 0
     private var darwinObserverTokens: [CFNotificationName] = []
     private var accessibilityTicker: DispatchSourceTimer?
     private var didWarnAboutAccessibility = false
+    private var regexCache: [String: NSRegularExpression] = [:]
 
     #if canImport(ApplicationServices)
     private var menuBarTimerItem: AXUIElement?
+    private var lastMenuBarScanTime: Date = .distantPast
+    private static let numericCountdownRegex = try? NSRegularExpression(pattern: "[0-9]+(?::[0-9]{2}){0,2}")
+    private static let unitCountdownRegex = try? NSRegularExpression(pattern: "([0-9]+)([hms])")
     #endif
 
     init(
@@ -173,6 +178,7 @@ private extension ClockTimerMonitor {
 
         #if canImport(ApplicationServices)
         menuBarTimerItem = nil
+        lastMenuBarScanTime = .distantPast
         #endif
 
         preferencesTimer = nil
@@ -260,9 +266,24 @@ private extension ClockTimerMonitor {
     }
 
     func startPeriodicPreferencesPoll() {
-        guard preferencesPollingTimer == nil else { return }
+        updatePreferencesPollCadence(forceImmediateReschedule: preferencesPollingTimer == nil)
+    }
+
+    func updatePreferencesPollCadence(forceImmediateReschedule: Bool = false) {
+        let isActive = (preferencesTimer?.state.isActive == true) || (trackedTimerID != nil)
+        let targetInterval: TimeInterval = isActive ? 1.0 : 5.0
+
+        guard forceImmediateReschedule || preferencesPollingTimer == nil || abs(currentPreferencesPollInterval - targetInterval) > 0.1 else {
+            return
+        }
+
+        stopPeriodicPreferencesPoll()
+        currentPreferencesPollInterval = targetInterval
+
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        let intervalMs = Int(targetInterval * 1000)
+        let leewayMs = isActive ? 150 : 750
+        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
         timer.setEventHandler { [weak self] in
             self?.reloadPreferencesTimer()
         }
@@ -274,6 +295,7 @@ private extension ClockTimerMonitor {
         preferencesPollingTimer?.setEventHandler {}
         preferencesPollingTimer?.cancel()
         preferencesPollingTimer = nil
+        currentPreferencesPollInterval = 0
     }
 
     @discardableResult
@@ -779,6 +801,7 @@ private extension ClockTimerMonitor {
         }
         currentPausedState = preferencesTimer?.state == .paused
         cancelCompletionClear()
+        updatePreferencesPollCadence()
     }
 
     func clearTrackedTimer() {
@@ -790,11 +813,13 @@ private extension ClockTimerMonitor {
         currentRemaining = nil
         currentPausedState = false
         publish(snapshot: nil)
+        updatePreferencesPollCadence()
     }
 
     func reloadPreferencesTimer() {
         let previousTimer = preferencesTimer
         preferencesTimer = loadPreferencesTimer()
+        updatePreferencesPollCadence()
 
         guard let preferencesTimer else {
             totalDurationHint = nil
@@ -895,8 +920,19 @@ private extension ClockTimerMonitor {
         }.first
     }
 
+    func cachedRegex(for pattern: String) -> NSRegularExpression? {
+        if let existing = regexCache[pattern] {
+            return existing
+        }
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else {
+            return nil
+        }
+        regexCache[pattern] = compiled
+        return compiled
+    }
+
     func firstMatch(pattern: String, in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let regex = cachedRegex(for: pattern) else {
             return nil
         }
 
@@ -913,7 +949,7 @@ private extension ClockTimerMonitor {
     }
 
     func parseLoggedTimers(from message: String) -> [LoggedTimerSummary] {
-        guard let regex = try? NSRegularExpression(pattern: "<MT(?:Mutable)?Timer:[^>]+>") else {
+        guard let regex = cachedRegex(for: "<MT(?:Mutable)?Timer:[^>]+>") else {
             return []
         }
 
@@ -990,6 +1026,7 @@ private extension ClockTimerMonitor {
 
         #if canImport(ApplicationServices)
         menuBarTimerItem = nil
+        lastMenuBarScanTime = .distantPast
         #endif
     }
 
@@ -1000,6 +1037,14 @@ private extension ClockTimerMonitor {
         }
 
         if menuBarTimerItem == nil {
+            let now = dateProvider()
+            guard now.timeIntervalSince(lastMenuBarScanTime) >= 5.0 else {
+                if logProcess == nil, preferencesTimer?.state.isActive != true {
+                    clearTrackedTimer()
+                }
+                return
+            }
+            lastMenuBarScanTime = now
             menuBarTimerItem = findMenuBarTimerItem()
         }
 
@@ -1108,8 +1153,10 @@ private extension ClockTimerMonitor {
     }
 
     func parseCountdownToken(from text: String) -> TimeInterval? {
-        let numericPattern = "[0-9]+(?::[0-9]{2}){0,2}"
-        if let range = text.range(of: numericPattern, options: .regularExpression) {
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        if let numericRegex = Self.numericCountdownRegex,
+           let match = numericRegex.firstMatch(in: text, range: fullRange),
+           let range = Range(match.range, in: text) {
             let components = text[range].split(separator: ":").compactMap { Double($0) }
             switch components.count {
             case 1:
@@ -1123,11 +1170,10 @@ private extension ClockTimerMonitor {
             }
         }
 
-        guard let regex = try? NSRegularExpression(pattern: "([0-9]+)([hms])") else {
+        guard let regex = Self.unitCountdownRegex else {
             return nil
         }
 
-        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, range: fullRange)
         guard !matches.isEmpty else { return nil }
 

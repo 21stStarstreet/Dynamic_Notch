@@ -95,8 +95,12 @@ final class BatteryObserver: ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.percentage = capacity
-            self.isCharging = onAC
+            if self.percentage != capacity {
+                self.percentage = capacity
+            }
+            if self.isCharging != onAC {
+                self.isCharging = onAC
+            }
 
             if !isInitialSeed, let prevOnAC = self.lastObservedOnAC, prevOnAC != onAC {
                 self.lastPowerTransitionTime = Date()

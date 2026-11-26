@@ -10,6 +10,7 @@ import Combine
 extension Notification.Name {
     static let notchLyricsToggleRequested = Notification.Name("notchLyricsToggleRequested")
     static let notchAudioRouteToggleRequested = Notification.Name("notchAudioRouteToggleRequested")
+    static let notchNowPlayingVolumeToggleRequested = Notification.Name("notchNowPlayingVolumeToggleRequested")
 }
 
 @MainActor
@@ -33,6 +34,7 @@ final class NowPlayingViewModel: ObservableObject {
     @Published var lyricsLoadFailed: Bool = false
     @Published var isLyricsExpanded: Bool = false
     @Published var isAudioRouteExpanded: Bool = false
+    @Published var isVolumeExpanded: Bool = false
     @Published var activeLyricIndex: Int? = nil
 
     private var tickTimer: AnyCancellable?
@@ -128,6 +130,13 @@ final class NowPlayingViewModel: ObservableObject {
     func toggleAudioRoute() {
         NotificationCenter.default.post(
             name: .notchAudioRouteToggleRequested,
+            object: nil
+        )
+    }
+
+    func toggleVolume() {
+        NotificationCenter.default.post(
+            name: .notchNowPlayingVolumeToggleRequested,
             object: nil
         )
     }

@@ -17,6 +17,9 @@ struct MediaControlsView: View {
     var favoriteTint: Color = Color(red: 0.114, green: 0.843, blue: 0.376)
     var onToggleLyrics: (() -> Void)? = nil
     var isLyricsActive: Bool = false
+    var onToggleVolume: (() -> Void)? = nil
+    var isVolumeActive: Bool = false
+    var volumeObserver: VolumeObserver? = nil
     var onToggleAudioRoute: (() -> Void)? = nil
     var isAudioRouteActive: Bool = false
     var lyricsTint: Color = .white
@@ -33,7 +36,7 @@ struct MediaControlsView: View {
             Spacer()
 
             // Center: strictly centered playback transport
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 transportButton(
                     id: 0,
                     systemName: "backward.fill",
@@ -55,10 +58,19 @@ struct MediaControlsView: View {
 
             Spacer()
 
-            // Right wing: Lyrics & AirPlay Audio Route
-            HStack(spacing: 6) {
+            // Right wing: Lyrics, Volume Drawer, & AirPlay Audio Route
+            HStack(spacing: 5) {
                 if let onToggleLyrics {
                     lyricsButton(action: onToggleLyrics)
+                }
+
+                if let onToggleVolume, let volumeObserver {
+                    VolumeDrawerToggleButton(
+                        volumeObserver: volumeObserver,
+                        isActive: isVolumeActive,
+                        accentTint: lyricsTint,
+                        action: onToggleVolume
+                    )
                 }
 
                 if let onToggleAudioRoute {
@@ -183,5 +195,62 @@ struct MediaControlsView: View {
             if isHovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
         }
         .help(id == 0 ? "Önceki Parça" : "Sonraki Parça")
+    }
+}
+
+private struct VolumeDrawerToggleButton: View {
+    @ObservedObject var volumeObserver: VolumeObserver
+    let isActive: Bool
+    let accentTint: Color
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    private var isEffectiveMuted: Bool {
+        volumeObserver.isMuted || volumeObserver.volume <= 0.005
+    }
+
+    private var iconName: String {
+        if isEffectiveMuted { return "speaker.slash.fill" }
+        if volumeObserver.volume < 0.33 { return "speaker.wave.1.fill" }
+        if volumeObserver.volume < 0.66 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
+    private var iconColor: Color {
+        if isActive { return accentTint }
+        if isEffectiveMuted { return .notchRed }
+        return .white.opacity(isHovered ? 1.0 : 0.70)
+    }
+
+    private var circleFill: Color {
+        if isActive { return accentTint.opacity(0.24) }
+        if isEffectiveMuted { return Color.notchRed.opacity(isHovered ? 0.24 : 0.14) }
+        return Color.white.opacity(isHovered ? 0.16 : 0.08)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: iconName)
+                .font(.system(size: 12.0, weight: .semibold))
+                .foregroundColor(iconColor)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 26, height: 26)
+                .background(
+                    Circle()
+                        .fill(circleFill)
+                )
+                .scaleEffect(isHovered ? 1.08 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .onDisappear {
+            isHovered = false
+        }
+        .help("Ses Düzeyi")
     }
 }

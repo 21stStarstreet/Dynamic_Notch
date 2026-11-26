@@ -22,8 +22,30 @@ final class CalendarManager: ObservableObject {
     @Published private(set) var hasAccess: Bool = false
     @Published private(set) var authorizationStatus: EKAuthorizationStatus = .notDetermined
     @Published private(set) var todayEvents: [CalendarEventItem] = []
+    @Published private(set) var todayReminders: [CalendarEventItem] = []
     @Published private(set) var activeOrNextEvent: CalendarEventItem? = nil
     @Published private(set) var isMeetingActiveOrImminent: Bool = false
+
+    var todayScheduleCount: Int {
+        todayEvents.count + todayReminders.count
+    }
+
+    func nextItem(after item: CalendarEventItem) -> CalendarEventItem? {
+        guard !item.isPlaceholder else { return nil }
+        if let nextEvent = todayEvents.first(where: { $0.id != item.id && $0.startDate > item.startDate }) {
+            return nextEvent
+        }
+        return todayReminders.first(where: { $0.id != item.id })
+    }
+
+    private var hasRemindersAccess: Bool {
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        if #available(macOS 14.0, *) {
+            return status == .fullAccess
+        } else {
+            return status == .authorized
+        }
+    }
 
     /// Callback invoked when an upcoming event enters the alert lead-time window
     var onEventAlertTriggered: ((CalendarEventItem) -> Void)?
@@ -62,41 +84,46 @@ final class CalendarManager: ObservableObject {
 
     // MARK: - Permissions & Setup
 
-    func checkAuthorizationStatus() {
+    func checkAuthorizationStatus(fetchOnAccess: Bool = true) {
+        let newStatus = EKEventStore.authorizationStatus(for: .event)
+        let newHasAccess: Bool
         if #available(macOS 14.0, *) {
-            authorizationStatus = EKEventStore.authorizationStatus(for: .event)
-            hasAccess = (authorizationStatus == .fullAccess)
+            newHasAccess = (newStatus == .fullAccess)
         } else {
-            authorizationStatus = EKEventStore.authorizationStatus(for: .event)
-            hasAccess = (authorizationStatus == .authorized)
+            newHasAccess = (newStatus == .authorized)
         }
 
-        if hasAccess {
+        if authorizationStatus != newStatus {
+            authorizationStatus = newStatus
+        }
+        if hasAccess != newHasAccess {
+            hasAccess = newHasAccess
+        }
+
+        if fetchOnAccess && (hasAccess || hasRemindersAccess) {
             fetchEvents()
         }
     }
 
     func requestAccess(completion: ((Bool) -> Void)? = nil) {
         if #available(macOS 14.0, *) {
-            eventStore.requestFullAccessToEvents { [weak self] granted, error in
+            eventStore.requestFullAccessToEvents { [weak self] granted, _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.checkAuthorizationStatus()
-                    if granted {
-                        self.fetchEvents()
+                    self.checkAuthorizationStatus(fetchOnAccess: false)
+                    self.fetchEvents {
+                        completion?(granted)
                     }
-                    completion?(granted)
                 }
             }
         } else {
-            eventStore.requestAccess(to: .event) { [weak self] granted, error in
+            eventStore.requestAccess(to: .event) { [weak self] granted, _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.checkAuthorizationStatus()
-                    if granted {
-                        self.fetchEvents()
+                    self.checkAuthorizationStatus(fetchOnAccess: false)
+                    self.fetchEvents {
+                        completion?(granted)
                     }
-                    completion?(granted)
                 }
             }
         }
@@ -129,8 +156,8 @@ final class CalendarManager: ObservableObject {
 
     private func startPeriodicTimer() {
         periodicRefreshTimer?.cancel()
-        // Check every 15 seconds to keep countdown accurate and trigger alerts promptly
-        periodicRefreshTimer = Timer.publish(every: 15.0, on: .main, in: .common)
+        // Check every 15 seconds with tolerance to keep countdown accurate and trigger alerts promptly
+        periodicRefreshTimer = Timer.publish(every: 15.0, tolerance: 3.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.updateActiveAndUpcomingState()
@@ -139,50 +166,133 @@ final class CalendarManager: ObservableObject {
 
     // MARK: - Event Fetching & Parsing
 
-    func fetchEvents() {
-        guard hasAccess else { return }
+    func fetchEvents(completion: (() -> Void)? = nil) {
+        let canFetchEvents = hasAccess
+        let canFetchReminders = hasRemindersAccess
+
+        guard canFetchEvents || canFetchReminders else {
+            if !todayEvents.isEmpty {
+                todayEvents = []
+            }
+            if !todayReminders.isEmpty {
+                todayReminders = []
+            }
+            updateActiveAndUpcomingState()
+            completion?()
+            return
+        }
+
+        let calendar = Calendar.current
+        let now = Date()
+        let startOfDay = calendar.startOfDay(for: now)
+        guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) else {
+            completion?()
+            return
+        }
+        let endOfToday = endOfDay.addingTimeInterval(-1)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let calendar = Calendar.current
-            let now = Date()
-            let startOfDay = calendar.startOfDay(for: now)
-            guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) else { return }
+            guard let self else {
+                Task { @MainActor in completion?() }
+                return
+            }
 
-            // Look back 30 minutes to catch meetings that just started
-            let searchStart = now.addingTimeInterval(-1800)
-            let predicate = self.eventStore.predicateForEvents(withStart: searchStart, end: endOfDay, calendars: nil)
-            let rawEvents = self.eventStore.events(matching: predicate)
+            let parsedEvents: [CalendarEventItem]
+            if canFetchEvents {
+                // Look back 30 minutes to catch meetings that just started
+                let searchStart = now.addingTimeInterval(-1800)
+                let predicate = self.eventStore.predicateForEvents(withStart: searchStart, end: endOfDay, calendars: nil)
+                let rawEvents = self.eventStore.events(matching: predicate)
 
-            let parsedItems: [CalendarEventItem] = rawEvents
-                .filter { !$0.isAllDay || $0.startDate >= startOfDay }
-                .filter { $0.endDate > now.addingTimeInterval(-60) } // Has not ended more than 1 min ago
-                .map { ekEvent in
-                    let color: Color
-                    if let cgColor = ekEvent.calendar.cgColor {
-                        color = Color(cgColor: cgColor)
-                    } else {
-                        color = Color(red: 0.22, green: 0.60, blue: 1.0)
+                parsedEvents = rawEvents
+                    .filter { !$0.isAllDay || $0.startDate >= startOfDay }
+                    .filter { $0.endDate > now.addingTimeInterval(-60) } // Has not ended more than 1 min ago
+                    .map { ekEvent in
+                        let color: Color
+                        if let cgColor = ekEvent.calendar.cgColor {
+                            color = Color(cgColor: cgColor)
+                        } else {
+                            color = Color(red: 0.22, green: 0.60, blue: 1.0)
+                        }
+
+                        return CalendarEventItem(
+                            id: ekEvent.eventIdentifier ?? UUID().uuidString,
+                            itemKind: .event,
+                            title: ekEvent.title ?? "İsimsiz Etkinlik",
+                            startDate: ekEvent.startDate,
+                            endDate: ekEvent.endDate,
+                            isAllDay: ekEvent.isAllDay,
+                            location: ekEvent.location,
+                            notes: ekEvent.notes,
+                            originalURL: ekEvent.url,
+                            calendarTitle: ekEvent.calendar.title,
+                            calendarColor: color
+                        )
                     }
+                    .sorted { $0.startDate < $1.startDate }
+            } else {
+                parsedEvents = []
+            }
 
-                    return CalendarEventItem(
-                        id: ekEvent.eventIdentifier ?? UUID().uuidString,
-                        title: ekEvent.title ?? "İsimsiz Etkinlik",
-                        startDate: ekEvent.startDate,
-                        endDate: ekEvent.endDate,
-                        isAllDay: ekEvent.isAllDay,
-                        location: ekEvent.location,
-                        notes: ekEvent.notes,
-                        originalURL: ekEvent.url,
-                        calendarTitle: ekEvent.calendar.title,
-                        calendarColor: color
-                    )
+            let finalize: ([CalendarEventItem]) -> Void = { parsedReminders in
+                Task { @MainActor in
+                    if self.todayEvents != parsedEvents {
+                        self.todayEvents = parsedEvents
+                    }
+                    if self.todayReminders != parsedReminders {
+                        self.todayReminders = parsedReminders
+                    }
+                    self.updateActiveAndUpcomingState()
+                    completion?()
                 }
-                .sorted { $0.startDate < $1.startDate }
+            }
 
-            DispatchQueue.main.async {
-                self.todayEvents = parsedItems
-                self.updateActiveAndUpcomingState()
+            guard canFetchReminders else {
+                finalize([])
+                return
+            }
+
+            let reminderPredicate = self.eventStore.predicateForIncompleteReminders(
+                withDueDateStarting: nil,
+                ending: endOfToday,
+                calendars: nil
+            )
+            self.eventStore.fetchReminders(matching: reminderPredicate) { rawReminders in
+                let parsedReminders: [CalendarEventItem] = (rawReminders ?? [])
+                    .filter { !$0.isCompleted }
+                    .compactMap { ekReminder -> CalendarEventItem? in
+                        guard let dueComps = ekReminder.dueDateComponents,
+                              let dueDate = calendar.date(from: dueComps),
+                              dueDate < endOfDay else {
+                            return nil
+                        }
+                        let hasExplicitTime = (dueComps.hour != nil)
+                        let effectiveEnd = hasExplicitTime ? dueDate.addingTimeInterval(1800) : endOfDay
+
+                        let color: Color
+                        if let cgColor = ekReminder.calendar?.cgColor {
+                            color = Color(cgColor: cgColor)
+                        } else {
+                            color = Color(red: 1.0, green: 0.58, blue: 0.0)
+                        }
+
+                        return CalendarEventItem(
+                            id: ekReminder.calendarItemIdentifier,
+                            itemKind: .reminder,
+                            title: ekReminder.title ?? "İsimsiz Anımsatıcı",
+                            startDate: dueDate,
+                            endDate: effectiveEnd,
+                            isAllDay: !hasExplicitTime,
+                            location: nil,
+                            notes: ekReminder.notes,
+                            originalURL: ekReminder.url,
+                            calendarTitle: ekReminder.calendar?.title ?? "Anımsatıcılar",
+                            calendarColor: color
+                        )
+                    }
+                    .sorted { $0.startDate < $1.startDate }
+
+                finalize(parsedReminders)
             }
         }
     }
@@ -191,8 +301,12 @@ final class CalendarManager: ObservableObject {
 
     private func updateActiveAndUpcomingState() {
         guard isEnabled else {
-            self.activeOrNextEvent = nil
-            self.isMeetingActiveOrImminent = false
+            if self.activeOrNextEvent != nil {
+                self.activeOrNextEvent = nil
+            }
+            if self.isMeetingActiveOrImminent {
+                self.isMeetingActiveOrImminent = false
+            }
             return
         }
 
@@ -200,25 +314,38 @@ final class CalendarManager: ObservableObject {
 
         // 1. Check for currently happening meeting
         if let current = todayEvents.first(where: { $0.isHappeningNow }) {
-            self.activeOrNextEvent = current
-            self.isMeetingActiveOrImminent = true
+            if self.activeOrNextEvent != current {
+                self.activeOrNextEvent = current
+            }
+            if !self.isMeetingActiveOrImminent {
+                self.isMeetingActiveOrImminent = true
+            }
             return
         }
 
         // 2. Otherwise find the closest upcoming event
         let upcoming = todayEvents.filter { $0.startDate > now }
         if let next = upcoming.first {
-            self.activeOrNextEvent = next
+            if self.activeOrNextEvent != next {
+                self.activeOrNextEvent = next
+            }
 
             // Imminent if within 15 minutes
             let timeUntil = next.timeUntilStart
-            self.isMeetingActiveOrImminent = (timeUntil <= 15 * 60)
+            let imminent = (timeUntil <= 15 * 60)
+            if self.isMeetingActiveOrImminent != imminent {
+                self.isMeetingActiveOrImminent = imminent
+            }
 
             // Check if alert should be triggered
             checkAlertTrigger(for: next)
         } else {
-            self.activeOrNextEvent = nil
-            self.isMeetingActiveOrImminent = false
+            if self.activeOrNextEvent != nil {
+                self.activeOrNextEvent = nil
+            }
+            if self.isMeetingActiveOrImminent {
+                self.isMeetingActiveOrImminent = false
+            }
         }
     }
 
@@ -246,7 +373,7 @@ final class CalendarManager: ObservableObject {
         }
     }
 
-    func openInCalendar(for item: CalendarEventItem) {
+    func openInCalendar(for item: CalendarEventItem? = nil) {
         // Direct Activation of macOS Calendar (Takvim)
         if let calendarAppURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") {
             let config = NSWorkspace.OpenConfiguration()
@@ -255,6 +382,40 @@ final class CalendarManager: ObservableObject {
         } else {
             let fallbackURL = URL(fileURLWithPath: "/System/Applications/Calendar.app")
             NSWorkspace.shared.open(fallbackURL)
+        }
+    }
+
+    func openInReminders() {
+        if let remindersAppURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.reminders") {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: remindersAppURL, configuration: config, completionHandler: nil)
+        } else {
+            let fallbackURL = URL(fileURLWithPath: "/System/Applications/Reminders.app")
+            NSWorkspace.shared.open(fallbackURL)
+        }
+    }
+
+    func completeReminder(id: String) {
+        if let idx = todayReminders.firstIndex(where: { $0.id == id }) {
+            todayReminders.remove(at: idx)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if let reminder = self.eventStore.calendarItem(withIdentifier: id) as? EKReminder {
+                reminder.isCompleted = true
+                reminder.completionDate = Date()
+                try? self.eventStore.save(reminder, commit: true)
+            }
+            Task { @MainActor [weak self] in
+                self?.fetchEvents()
+            }
+        }
+    }
+
+    func openCalendarPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+            NSWorkspace.shared.open(url)
         }
     }
 

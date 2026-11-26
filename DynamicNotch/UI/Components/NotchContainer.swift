@@ -122,7 +122,7 @@ struct NotchContainerView: View {
             case .timer, .timerSetup, .onboarding:
                 return 24.0
             case .emptySquareMenu:
-                return 48.0
+                return QuickActionMenuGeometryEngine.outerBottomCornerRadius
             case .cameraMirror:
                 return 36.0
             case .welcomeGreeting:
@@ -156,7 +156,7 @@ struct NotchContainerView: View {
                 return min(effectivePillSize.height / 2.0, 36.0)
             }
             if case .emptySquareMenu = viewModel.displayedContent {
-                return 48.0
+                return QuickActionMenuGeometryEngine.outerBottomCornerRadius
             }
             if case .cameraMirror = viewModel.displayedContent {
                 return 36.0
@@ -175,7 +175,7 @@ struct NotchContainerView: View {
                 return 20.0
             case .quickNote, .quickReminder:
                 return 13.0
-            case .quickNoteSaved, .quickReminderSaved:
+            case .quickNoteSaved, .quickReminderSaved, .shortcutRunning, .shortcutCompleted:
                 return 12.0
             case .spotifyAuthorized, .accessibilityPermissionRequired:
                 return 16.0
@@ -228,7 +228,7 @@ struct NotchContainerView: View {
         case .accessibilityPermissionRequired:
             return topCutoutClearance + 12.0
         case .emptySquareMenu:
-            return topCutoutClearance
+            return 0.0
         case .cameraMirror:
             return topCutoutClearance + 12.0
         default:
@@ -245,7 +245,7 @@ struct NotchContainerView: View {
                 return 20.0
             case .quickNote, .quickReminder:
                 return 13.0
-            case .quickNoteSaved, .quickReminderSaved:
+            case .quickNoteSaved, .quickReminderSaved, .shortcutRunning, .shortcutCompleted:
                 return 12.0
             case .spotifyAuthorized, .accessibilityPermissionRequired:
                 return 16.0
@@ -281,7 +281,7 @@ struct NotchContainerView: View {
             return 32.0
         case .quickNote, .quickReminder:
             return 13.0
-        case .quickNoteSaved, .quickReminderSaved:
+        case .quickNoteSaved, .quickReminderSaved, .shortcutRunning, .shortcutCompleted:
             return 12.0
         case .spotifyAuthorized:
             return 24.0
@@ -580,8 +580,74 @@ struct NotchContainerView: View {
 //        )
 //    }
 
+    // MARK: - iOS 26 Control Center Liquid Glass Outer Shell (`.emptySquareMenu` only)
+    // Pure black (#000000) fallback toggle: set `useControlCenterGlassShell = false` to revert.
+    private let useControlCenterGlassShell: Bool = false
+
+    private var isControlCenterGlassActive: Bool {
+        guard useControlCenterGlassShell else { return false }
+        guard viewModel.isExpanded, !viewModel.isMenuBarDodging else { return false }
+        if case .emptySquareMenu = viewModel.displayedContent { return true }
+        return false
+    }
+
+    private var controlCenterGlassOverlayStyle: AnyShapeStyle {
+        if isFloating {
+            return AnyShapeStyle(
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.24),
+                        Color(white: 0.04).opacity(0.36)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+
+        let totalH = max(effectivePillSize.height, 1.0)
+        let cutStop = min(0.32, max(0.05, topCutoutClearance / totalH))
+        let fadeStop = min(0.46, cutStop + (22.0 / totalH))
+
+        return AnyShapeStyle(
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.98), location: 0.0),
+                    .init(color: Color.black.opacity(0.92), location: cutStop),
+                    .init(color: Color.black.opacity(0.30), location: fadeStop),
+                    .init(color: Color.black.opacity(0.22), location: 0.72),
+                    .init(color: Color.black.opacity(0.32), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+
+    private var controlCenterRimStyle: AnyShapeStyle {
+        AnyShapeStyle(
+            LinearGradient(
+                colors: [
+                    Color.white.opacity(0.42),
+                    Color.white.opacity(0.14),
+                    Color.white.opacity(0.28)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+    }
+
     private var mainNotchCard: some View {
         ZStack(alignment: (isFloating && (!viewModel.isExpanded || viewModel.displayedContent == .welcomeGreeting)) ? .center : .top) {
+            if isControlCenterGlassActive {
+                ControlCenterGlassBackdropView(material: .hudWindow)
+                    .frame(
+                        width: effectivePillSize.width,
+                        height: effectivePillSize.height
+                    )
+                    .allowsHitTesting(false)
+            }
 //            if isClipboardGlassActive {
 //                NotchGlassBackdropView(material: .hudWindow)
 //                    .frame(
@@ -595,12 +661,16 @@ struct NotchContainerView: View {
             // so the path morphs at a locked 120 FPS without ZStack size jumps.
             if isFloating {
                 DynamicIslandShape(cornerRadius: capsuleCornerRadius)
-                    .fill(Color.black)
+                    .fill(isControlCenterGlassActive ? controlCenterGlassOverlayStyle : AnyShapeStyle(Color.black))
+                    // Pure black fallback: .fill(Color.black)
                     // Liquid Glass variant (preserved):
                     // .fill(isClipboardGlassActive ? clipboardGlassOverlayStyle : AnyShapeStyle(Color.black))
                     .overlay(
                         DynamicIslandRimShape(cornerRadius: capsuleCornerRadius)
-                            .stroke(rimStrokeColor, lineWidth: 0.85)
+                            .stroke(
+                                isControlCenterGlassActive ? controlCenterRimStyle : AnyShapeStyle(rimStrokeColor),
+                                lineWidth: isControlCenterGlassActive ? 0.95 : 0.85
+                            )
                             // Liquid Glass lineWidth variant (preserved):
                             // .stroke(rimStrokeColor, lineWidth: isClipboardGlassActive ? 0.95 : 0.85)
                     )
@@ -609,7 +679,7 @@ struct NotchContainerView: View {
                         height: effectivePillSize.height
                     )
                     .shadow(
-                        color: .black.opacity((viewModel.isExpanded && !viewModel.isMenuBarDodging) ? 0.45 : (viewModel.hasActiveContent ? 0.28 : 0.0)),
+                        color: .black.opacity((viewModel.isExpanded && !viewModel.isMenuBarDodging) ? (isControlCenterGlassActive ? 0.34 : 0.45) : (viewModel.hasActiveContent ? 0.28 : 0.0)),
                         // Liquid Glass shadow variant (preserved):
                         // color: .black.opacity((viewModel.isExpanded && !viewModel.isMenuBarDodging) ? (isClipboardGlassActive ? 0.30 : 0.45) : (viewModel.hasActiveContent ? 0.28 : 0.0)),
                         radius: viewModel.isExpanded ? 16 : (isFloating ? 6 : 8),
@@ -621,7 +691,8 @@ struct NotchContainerView: View {
                     cornerRadius: bottomCornerRadius,
                     topEarRadius: topEarRadius
                 )
-                .fill(Color.black)
+                .fill(isControlCenterGlassActive ? controlCenterGlassOverlayStyle : AnyShapeStyle(Color.black))
+                // Pure black fallback: .fill(Color.black)
                 // Liquid Glass variant (preserved):
                 // .fill(isClipboardGlassActive ? clipboardGlassOverlayStyle : AnyShapeStyle(Color.black))
                 .overlay(
@@ -630,8 +701,8 @@ struct NotchContainerView: View {
                         bottomCornerRadius: bottomCornerRadius
                     )
                     .stroke(
-                        rimStrokeColor,
-                        lineWidth: 0.85
+                        isControlCenterGlassActive ? controlCenterRimStyle : AnyShapeStyle(rimStrokeColor),
+                        lineWidth: isControlCenterGlassActive ? 0.95 : 0.85
                         // Liquid Glass lineWidth variant (preserved):
                         // lineWidth: isClipboardGlassActive ? 0.95 : 0.85
                     )
@@ -641,7 +712,7 @@ struct NotchContainerView: View {
                     height: effectivePillSize.height
                 )
                 .shadow(
-                    color: .black.opacity((viewModel.isExpanded && (!viewModel.isMenuBarDodging || viewModel.isShowingOnboardingOrGreeting)) ? 0.42 : 0.0),
+                    color: .black.opacity((viewModel.isExpanded && (!viewModel.isMenuBarDodging || viewModel.isShowingOnboardingOrGreeting)) ? (isControlCenterGlassActive ? 0.30 : 0.42) : 0.0),
                     // Liquid Glass shadow variant (preserved):
                     // color: .black.opacity((viewModel.isExpanded && (!viewModel.isMenuBarDodging || viewModel.isShowingOnboardingOrGreeting)) ? (isClipboardGlassActive ? 0.28 : 0.42) : 0.0),
                     radius: 12,
@@ -710,6 +781,7 @@ struct NotchContainerView: View {
                 .onEnded { value in
                     guard viewModel.isExpanded else { return }
                     guard !viewModel.isInteractingWithControl && !viewModel.isHoveringSlider else { return }
+                    guard !ControlCenterManager.shared.isBusyEditing else { return }
                     guard viewModel.canSwipeToSquareMenu || viewModel.displayedContent == .emptySquareMenu else { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
@@ -984,16 +1056,21 @@ struct CompactNotchWingsView: View {
             ScreenRecordingWingDot()
 
         case .timer(let item):
-            let isUrgent = item.remaining <= 60.0
-            let tintColor: Color = item.isExpired ? .notchRed : (isUrgent ? .notchRed : .notchOrange)
-            ZStack {
-                Circle()
-                    .fill(tintColor.opacity(0.20))
-                    .frame(width: 20, height: 20)
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                let rem = item.isPaused
+                    ? (item.remainingWhenPaused ?? item.remaining)
+                    : max(0, item.endDate.timeIntervalSince(context.date))
+                let isUrgent = rem <= 60.0
+                let tintColor: Color = item.isExpired ? .notchRed : (isUrgent ? .notchRed : .notchOrange)
+                ZStack {
+                    Circle()
+                        .fill(tintColor.opacity(0.20))
+                        .frame(width: 20, height: 20)
 
-                Image(systemName: item.isPaused ? "pause.fill" : "timer")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(tintColor)
+                    Image(systemName: item.isPaused ? "pause.fill" : "timer")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(tintColor)
+                }
             }
 
         case .noInternet:
@@ -1039,6 +1116,29 @@ struct CompactNotchWingsView: View {
                 Image(systemName: "eject.fill")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.notchGreen)
+            }
+
+        case .shortcutRunning:
+            ZStack {
+                Circle()
+                    .fill(Color(red: 0.42, green: 0.36, blue: 0.96).opacity(0.24))
+                    .frame(width: 20, height: 20)
+
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(red: 0.64, green: 0.58, blue: 1.0))
+            }
+
+        case .shortcutCompleted(let item):
+            let badgeColor: Color = item.phase == .failed ? .notchRed : .notchGreen
+            ZStack {
+                Circle()
+                    .fill(badgeColor.opacity(0.22))
+                    .frame(width: 20, height: 20)
+
+                Image(systemName: item.phase == .failed ? "xmark" : "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(badgeColor)
             }
 
         case .calendarEvent(let event), .calendarAlert(let event):
@@ -1210,12 +1310,12 @@ struct CompactNotchWingsView: View {
             }
 
         case .timer(let item):
-            let isUrgent = item.remaining <= 60.0
-            let tintColor: Color = item.isExpired ? .notchRed : (isUrgent ? .notchRed : .notchOrange)
-            TimelineView(.animation(minimumInterval: 0.25, paused: item.isPaused)) { context in
+            TimelineView(.animation(minimumInterval: 0.5, paused: item.isPaused || item.isExpired)) { context in
                 let rem = item.isPaused
                     ? (item.remainingWhenPaused ?? item.remaining)
                     : max(0, item.endDate.timeIntervalSince(context.date))
+                let isUrgent = rem <= 60.0
+                let tintColor: Color = item.isExpired ? .notchRed : (isUrgent ? .notchRed : .notchOrange)
                 let hours = Int(rem) / 3600
                 let minutes = (Int(rem) % 3600) / 60
                 let seconds = Int(rem) % 60
@@ -1297,6 +1397,16 @@ struct CompactNotchWingsView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
 
+        case .shortcutRunning:
+            ShortcutCompactProgressRing(size: 16.5, lineWidth: 2.0)
+
+        case .shortcutCompleted(let item):
+            Text(item.phase == .failed ? "Hata" : "Tamam")
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .foregroundColor(item.phase == .failed ? .notchRed : .notchGreen)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
         default:
             EmptyView()
         }
@@ -1317,6 +1427,38 @@ struct CompactNotchWingsView: View {
             return "sun.min.fill"
         } else {
             return "sun.max.fill"
+        }
+    }
+}
+
+// MARK: - Live Behind-Window Liquid Glass Backdrop (NSVisualEffectView — Control Center & Preserved)
+
+private struct ControlCenterGlassBackdropView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.material = material
+        view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
+        view.wantsLayer = true
+        view.layer?.masksToBounds = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.material != material {
+            nsView.material = material
+        }
+        if nsView.blendingMode != .behindWindow {
+            nsView.blendingMode = .behindWindow
+        }
+        if nsView.state != .active {
+            nsView.state = .active
+        }
+        if nsView.appearance?.name != .darkAqua {
+            nsView.appearance = NSAppearance(named: .darkAqua)
         }
     }
 }

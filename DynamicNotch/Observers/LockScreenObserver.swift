@@ -105,19 +105,25 @@ final class LockScreenObserver: ObservableObject {
     @objc private func screensDidSleep() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.isLocked = true
+            self.pollTimer?.cancel()
+            self.pollTimer = nil
+            if !self.isLocked {
+                self.isLocked = true
+            }
         }
     }
 
     @objc private func screensDidWake() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.setupPollingTimer()
             self.checkInitialLockState()
         }
     }
 
     private func setupPollingTimer() {
-        pollTimer = Timer.publish(every: 1.0, on: .main, in: .common)
+        pollTimer?.cancel()
+        pollTimer = Timer.publish(every: 4.0, tolerance: 1.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.pollLockState()

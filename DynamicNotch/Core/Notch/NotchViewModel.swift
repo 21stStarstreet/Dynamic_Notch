@@ -75,6 +75,7 @@ final class NotchViewModel: ObservableObject {
     @Published private(set) var activeCalendarActivity: NotchState.ContentType?
     @Published private(set) var activeHotspotActivity: NotchState.ContentType?
     @Published private(set) var activeScreenRecordingActivity: NotchState.ContentType?
+    @Published private(set) var activeShortcutActivity: NotchState.ContentType?
 
     // MARK: - System Observers
 
@@ -320,7 +321,7 @@ final class NotchViewModel: ObservableObject {
     }
 
     private var sortedLiveActivities: [NotchState.ContentType] {
-        [activeScreenRecordingActivity, activeTimerActivity, activeNowPlaying, activeCalendarActivity, activeHotspotActivity, activeExternalDriveActivity, activeDownload]
+        [activeScreenRecordingActivity, activeShortcutActivity, activeTimerActivity, activeNowPlaying, activeCalendarActivity, activeHotspotActivity, activeExternalDriveActivity, activeDownload]
             .compactMap { $0 }
             .sorted(by: { $0.priority > $1.priority })
     }
@@ -603,7 +604,7 @@ final class NotchViewModel: ObservableObject {
             } else if let live = activeLiveActivity {
                 if !isExpanded {
                     expandFromIdleOrCompact(for: live)
-                } else if displayedContent != .emptySquareMenu,
+                } else if displayedContent != .emptySquareMenu && displayedContent != .cameraMirror,
                           let visible = currentVisibleContent,
                           !visible.updatesInPlace(with: live, isExpanded: true) {
                     transitionThroughCutout(to: live, expand: true)
@@ -626,8 +627,13 @@ final class NotchViewModel: ObservableObject {
                 return
             }
 
-            // Quick Access Menu closes 1.0 second after cursor exit
+            // Quick Access Menu closes 1.0 second after cursor exit (unless actively customizing in Edit Mode)
             if let content = displayedContent, case .emptySquareMenu = content {
+                if ControlCenterManager.shared.isBusyEditing ||
+                   ControlCenterManager.shared.isMenuTracking ||
+                   (windowController?.isPanelKeyWindow == true) {
+                    return
+                }
                 let duration = content.idleInactivityDuration ?? 1.0
                 scheduleAlertDismiss(duration: duration, for: content)
                 return
@@ -635,12 +641,15 @@ final class NotchViewModel: ObservableObject {
 
             // User requirement: "cursor da gelirse cursor çıktığından sonra 3 saniye sonrasında otomatik kapanmalı."
             // The moment cursor leaves an expanded interactive action card, start the 3.0-second auto-close timer immediately!
+            // Camera Mirror stays open indefinitely until the user explicitly closes it.
             if let alert = currentAlert, alert.isInteractiveActionCard {
+                if case .cameraMirror = alert { return }
                 let duration = alert.idleInactivityDuration ?? 3.0
                 scheduleAlertDismiss(duration: duration, for: alert)
                 return
             }
             if let content = displayedContent, content.isInteractiveActionCard {
+                if case .cameraMirror = content { return }
                 let duration = content.idleInactivityDuration ?? 3.0
                 scheduleAlertDismiss(duration: duration, for: content)
                 return
@@ -685,8 +694,9 @@ final class NotchViewModel: ObservableObject {
                         return
                     }
 
-                    if NowPlayingViewModel.shared.isAudioRouteExpanded {
+                    if NowPlayingViewModel.shared.isAudioRouteExpanded || NowPlayingViewModel.shared.isVolumeExpanded {
                         NowPlayingViewModel.shared.isAudioRouteExpanded = false
+                        NowPlayingViewModel.shared.isVolumeExpanded = false
                         if self.activeLiveActivity != nil {
                             self.showCompactWings()
                         } else {
@@ -764,6 +774,14 @@ final class NotchViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // 1c2. Now Playing Volume Drawer Resize
+        NotificationCenter.default.publisher(for: .notchNowPlayingVolumeToggleRequested)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.toggleNowPlayingVolume()
+            }
+            .store(in: &cancellables)
+
         // 1d. Volume HUD Audio Route Picker Horizontal Resize
         NotificationCenter.default.publisher(for: VolumeHUDViewModel.notchVolumeAudioRouteToggleRequested)
             .receive(on: DispatchQueue.main)
@@ -779,6 +797,7 @@ final class NotchViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, !self.isMissionControlSuspended, self.isExpanded else { return }
+                if self.displayedContent == .cameraMirror || self.currentAlert == .cameraMirror { return }
                 self.collapseToIdleOrCompact()
             }
             .store(in: &cancellables)
@@ -817,6 +836,7 @@ final class NotchViewModel: ObservableObject {
             .debounce(for: .milliseconds(50), scheduler: DispatchQueue.main)
             .sink { [weak self] vol in
                 guard let self, self.showVolume else { return }
+                if self.isWithinControlCenterSliderSuppression || self.isWithinNowPlayingVolumeSuppression { return }
                 self.handleIncoming(.volumeChange(vol))
             }
             .store(in: &cancellables)
@@ -827,6 +847,7 @@ final class NotchViewModel: ObservableObject {
             .compactMap { $0 }
             .sink { [weak self] isMuted in
                 guard let self, self.showVolume else { return }
+                if self.isWithinControlCenterSliderSuppression || self.isWithinNowPlayingVolumeSuppression { return }
                 if isMuted {
                     self.handleIncoming(.muted(true))
                 } else {
@@ -842,6 +863,7 @@ final class NotchViewModel: ObservableObject {
             .debounce(for: .milliseconds(35), scheduler: DispatchQueue.main)
             .sink { [weak self] b in
                 guard let self, self.showBrightness else { return }
+                if self.isWithinControlCenterSliderSuppression { return }
                 // Suppress automatic OS brightness adjustments triggered by connecting or
                 // disconnecting the power adapter ("Slightly dim display on battery")
                 if self.batteryObserver.isWithinPowerTransitionCooldown {
@@ -858,6 +880,7 @@ final class NotchViewModel: ObservableObject {
             .debounce(for: .milliseconds(35), scheduler: DispatchQueue.main)
             .sink { [weak self] b in
                 guard let self, self.showKeyboardBrightness else { return }
+                if self.isWithinControlCenterSliderSuppression { return }
                 self.handleIncoming(.keyboardBrightnessChange(b))
             }
             .store(in: &cancellables)
@@ -954,6 +977,9 @@ final class NotchViewModel: ObservableObject {
             .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.showClipboard else { return }
+                if self.isExpanded && (self.displayedContent == .cameraMirror || self.currentAlert == .cameraMirror) {
+                    return
+                }
                 let items = self.clipboardObserver.clipboardItems
                 guard !items.isEmpty else { return }
                 self.handleIncoming(.clipboard(items))
@@ -1201,6 +1227,11 @@ final class NotchViewModel: ObservableObject {
                 activeScreenRecordingActivity = liveActivity
             }
             updateLiveActivityRetentionTimer(for: liveActivity, kind: .screenRecording)
+        case .shortcutRunning:
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.70)) {
+                activeShortcutActivity = liveActivity
+            }
+            updateLiveActivityRetentionTimer(for: liveActivity, kind: .shortcut)
         default:
             break
         }
@@ -1241,7 +1272,7 @@ final class NotchViewModel: ObservableObject {
         }
     }
 
-    private enum LiveActivityKind: Hashable { case nowPlaying, download, timer, externalDrive, calendarEvent, hotspot, screenRecording }
+    private enum LiveActivityKind: Hashable { case nowPlaying, download, timer, externalDrive, calendarEvent, hotspot, screenRecording, shortcut }
 
     /// Centrally enforces the 5-minute retention policy for any LiveActivity that enters
     /// a paused or idle state, while keeping actively running activities alive indefinitely.
@@ -1277,6 +1308,7 @@ final class NotchViewModel: ObservableObject {
         case .calendarEvent:   wasActive = (activeCalendarActivity != nil)
         case .hotspot:         wasActive = (activeHotspotActivity != nil)
         case .screenRecording: wasActive = (activeScreenRecordingActivity != nil)
+        case .shortcut:        wasActive = (activeShortcutActivity != nil)
         }
         guard wasActive else { return }
 
@@ -1296,6 +1328,8 @@ final class NotchViewModel: ObservableObject {
                 activeHotspotActivity = nil
             case .screenRecording:
                 activeScreenRecordingActivity = nil
+            case .shortcut:
+                activeShortcutActivity = nil
             }
 
             let remainingCount = sortedLiveActivities.count
@@ -1459,7 +1493,9 @@ final class NotchViewModel: ObservableObject {
     private func scheduleAlertDismiss(duration: TimeInterval, for alert: NotchState.ContentType) {
         if case .onboarding = alert { return }
         if case .welcomeGreeting = alert { return }
+        if case .cameraMirror = alert { return }
         if isShowingOnboardingOrGreeting { return }
+        if (displayedContent == .cameraMirror || currentAlert == .cameraMirror) && pendingTransitionTarget == nil { return }
         if isHovered { return }
         if isInteractingWithControl || isHoveringSlider { return }
 
@@ -1474,7 +1510,7 @@ final class NotchViewModel: ObservableObject {
 
     private func onAlertCompleted() {
         defer { schedulePromotionOfDeferredAlerts() }
-        if isShowingOnboardingOrGreeting || isHovered || isInteractingWithControl || isHoveringSlider {
+        if isShowingOnboardingOrGreeting || isHovered || isInteractingWithControl || isHoveringSlider || shouldSuppressAutoCollapse {
             return
         }
         if currentAlert == .shelf && !ShelfManager.shared.items.isEmpty {
@@ -1574,6 +1610,7 @@ final class NotchViewModel: ObservableObject {
 
     private func handleScreenLockChanged(_ locked: Bool) {
         if locked {
+            wasShowingCameraMirrorBeforeMissionControl = false
             isScreenLocked = true
             isLockScreenUnlocking = false
             hoverExitTimer?.cancel()
@@ -1792,7 +1829,7 @@ final class NotchViewModel: ObservableObject {
 
     /// Expands the notch from Idle (`hiddenSize`) or from the SAME item's Compact Wings.
     private func expandFromIdleOrCompact(for content: NotchState.ContentType) {
-        if displayedContent == .cameraMirror {
+        if displayedContent == .cameraMirror && content != .cameraMirror {
             CameraCaptureManager.shared.stopSession()
         }
 
@@ -1900,10 +1937,11 @@ final class NotchViewModel: ObservableObject {
             transitionGrace: 0.0
         )
 
-        isNotchVisible           = true
-        displayedCompactActivity = content
-        displayedContent         = content
-        state                    = .expanded(content)
+        if !isNotchVisible { isNotchVisible = true }
+        if displayedCompactActivity != content { displayedCompactActivity = content }
+        if displayedContent != content { displayedContent = content }
+        let targetState: NotchState = .expanded(content)
+        if state != targetState { state = targetState }
 
         if expandedContentSize != targetSize || pillSize != targetSize {
             withAnimation(selectedExpandAnimation) {
@@ -1926,24 +1964,25 @@ final class NotchViewModel: ObservableObject {
 
         windowController?.collapseToCompact()
 
-        isNotchVisible            = true
-        displayedCompactActivity  = content
-        displayedContent          = content
-        expandedContentSize       = targetSize
-        isCompactWingsSwappingOut = false
+        if !isNotchVisible { isNotchVisible = true }
+        if displayedCompactActivity != content { displayedCompactActivity = content }
+        if displayedContent != content { displayedContent = content }
+        if expandedContentSize != targetSize { expandedContentSize = targetSize }
+        if isCompactWingsSwappingOut { isCompactWingsSwappingOut = false }
 
+        let targetState: NotchState = .expanded(content)
         if wasExpanded {
             withAnimation(selectedCollapseAnimation) {
-                state            = .expanded(content)
-                hasActiveContent = true
-                isExpanded       = false
-                pillSize         = compactSize
+                if state != targetState { state = targetState }
+                if !hasActiveContent { hasActiveContent = true }
+                if isExpanded { isExpanded = false }
+                if pillSize != compactSize { pillSize = compactSize }
             }
         } else {
-            state            = .expanded(content)
-            hasActiveContent = true
-            isExpanded       = false
-            pillSize         = compactSize
+            if state != targetState { state = targetState }
+            if !hasActiveContent { hasActiveContent = true }
+            if isExpanded { isExpanded = false }
+            if pillSize != compactSize { pillSize = compactSize }
         }
     }
 
@@ -2144,6 +2183,12 @@ final class NotchViewModel: ObservableObject {
         // Never defer user-initiated action cards (notes, clipboard, shelf...)
         if alert.isInteractiveActionCard { return false }
 
+        // While Camera Mirror is open, route all other automatic system alerts
+        // (Focus changes, screenshots, drive ejections, etc.) to Satellite Orbs so Mirror never closes.
+        if isExpanded && (displayedContent == .cameraMirror || currentAlert == .cameraMirror) {
+            return true
+        }
+
         // Transient system & HUD alerts that must wait on the side (Satellite Orb)
         // instead of kicking the user out of their active action:
         switch alert {
@@ -2231,6 +2276,10 @@ final class NotchViewModel: ObservableObject {
     var shouldSuppressAutoCollapse: Bool {
         if isShowingOnboardingOrGreeting { return true }
         if isInteractingWithControl || isHoveringSlider { return true }
+        if displayedContent == .emptySquareMenu {
+            if ControlCenterManager.shared.isBusyEditing || ControlCenterManager.shared.isMenuTracking { return true }
+            if windowController?.isPanelKeyWindow == true { return true }
+        }
         for content in [displayedContent, currentAlert].compactMap({ $0 }) {
             if content.isExemptFromAutoCollapse { return true }
             if content.isTextInputCard && windowController?.isPanelKeyWindow == true { return true }
@@ -2253,10 +2302,17 @@ final class NotchViewModel: ObservableObject {
         isHoveringSlider = false
         isHoveringInteractiveScrollZone = false
         isInteractingWithControl = false
+        isAdjustingControlCenterSlider = false
+        controlCenterSliderCooldownUntil = .distantPast
+        isAdjustingNowPlayingVolume = false
+        nowPlayingVolumeCooldownUntil = .distantPast
         contentBeforeSquareMenu = nil
         isShowingSpacesSubpanel = false
+        ControlCenterManager.shared.exitEditMode()
+        windowController?.setKeyFocus(false)
         VolumeHUDViewModel.shared.isAudioRouteExpanded = false
         NowPlayingViewModel.shared.isAudioRouteExpanded = false
+        NowPlayingViewModel.shared.isVolumeExpanded = false
 
         if displayedContent == .cameraMirror || currentAlert == .cameraMirror {
             CameraCaptureManager.shared.stopSession()
@@ -2381,6 +2437,9 @@ final class NotchViewModel: ObservableObject {
             if NowPlayingViewModel.shared.isAudioRouteExpanded {
                 NowPlayingViewModel.shared.isAudioRouteExpanded = false
             }
+            if NowPlayingViewModel.shared.isVolumeExpanded {
+                NowPlayingViewModel.shared.isVolumeExpanded = false
+            }
             NowPlayingViewModel.shared.isLyricsExpanded.toggle()
             let targetSize = effectiveTargetSize(for: active, screen: screen)
             expandedContentSize = targetSize
@@ -2401,7 +2460,33 @@ final class NotchViewModel: ObservableObject {
             if NowPlayingViewModel.shared.isLyricsExpanded {
                 NowPlayingViewModel.shared.isLyricsExpanded = false
             }
+            if NowPlayingViewModel.shared.isVolumeExpanded {
+                NowPlayingViewModel.shared.isVolumeExpanded = false
+            }
             NowPlayingViewModel.shared.isAudioRouteExpanded.toggle()
+            let targetSize = effectiveTargetSize(for: active, screen: screen)
+            expandedContentSize = targetSize
+            pillSize            = targetSize
+        }
+
+        windowController?.expand(
+            to: pillSize,
+            preserveHoverRetention: true
+        )
+    }
+
+    func toggleNowPlayingVolume() {
+        guard isExpanded, case .nowPlaying = displayedContent, let active = activeNowPlaying else { return }
+        let screen = activeScreen
+
+        withAnimation(selectedExpandAnimation) {
+            if NowPlayingViewModel.shared.isLyricsExpanded {
+                NowPlayingViewModel.shared.isLyricsExpanded = false
+            }
+            if NowPlayingViewModel.shared.isAudioRouteExpanded {
+                NowPlayingViewModel.shared.isAudioRouteExpanded = false
+            }
+            NowPlayingViewModel.shared.isVolumeExpanded.toggle()
             let targetSize = effectiveTargetSize(for: active, screen: screen)
             expandedContentSize = targetSize
             pillSize            = targetSize
@@ -2499,6 +2584,8 @@ final class NotchViewModel: ObservableObject {
 
         let isInteractive = currentAlert?.isInteractiveActionCard == true || displayedContent?.isInteractiveActionCard == true
         if isInteractive {
+            ControlCenterManager.shared.exitEditMode()
+            windowController?.setKeyFocus(false)
             dismissTimer?.cancel()
             dismissTimer = nil
             withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
@@ -2718,6 +2805,7 @@ final class NotchViewModel: ObservableObject {
     }
 
     func dismiss() {
+        wasShowingCameraMirrorBeforeMissionControl = false
         alertQueue.removeAll()
         deferredAlerts.removeAll()
         activeNowPlaying    = nil
@@ -3047,20 +3135,85 @@ final class NotchViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Empty Square Menu (2-Finger Swipe Left / Right Gesture)
+    // MARK: - Empty Square Menu (2-Finger Swipe Left / Right Gesture & iOS 26 Control Center)
 
     private var contentBeforeSquareMenu: NotchState.ContentType?
-    @Published var isShowingSpacesSubpanel: Bool = false
+    @Published var isShowingSpacesSubpanel: Bool = false {
+        didSet {
+            guard oldValue != isShowingSpacesSubpanel,
+                  isExpanded,
+                  displayedContent == .emptySquareMenu else { return }
+            refreshSquareMenuBounds(animated: true)
+        }
+    }
 
-    // MARK: - Control Interaction Suppression (Prevents card gestures while dragging sliders/scrubbers)
+    // MARK: - Control Interaction & Internal Slider Suppression (Prevents card gestures & HUD popups while dragging)
     @Published var isInteractingWithControl: Bool = false
     @Published var isHoveringSlider: Bool = false
+    @Published var isAdjustingControlCenterSlider: Bool = false
+    private var controlCenterSliderCooldownUntil: Date = .distantPast
+    private var isAdjustingNowPlayingVolume: Bool = false
+    private var nowPlayingVolumeCooldownUntil: Date = .distantPast
     /// `true` while the cursor is directly over an active scrollable or drawable child region
     /// (e.g. the drawing pad in Scribble, the carousel cards in Clipboard, the file items strip in Shelf, or lyrics list).
     /// When `true`, horizontal swipes/drags belong strictly to that child region and do NOT switch to the Quick Action menu.
     /// When `false` (e.g. cursor is on the header bar, top notch edge, or margins), swiping to the Quick Action menu is fully allowed!
     @Published var isHoveringInteractiveScrollZone: Bool = false
     private var controlInteractionDebounceWorkItem: DispatchWorkItem?
+
+    var isWithinControlCenterSliderSuppression: Bool {
+        guard displayedContent == .emptySquareMenu, isExpanded else { return false }
+        return isAdjustingControlCenterSlider || Date() < controlCenterSliderCooldownUntil
+    }
+
+    func markControlCenterSliderInteraction(module: ControlModuleKind) {
+        ControlCenterManager.shared.activeSliderModule = module
+        isAdjustingControlCenterSlider = true
+        controlCenterSliderCooldownUntil = Date().addingTimeInterval(0.7)
+        beginControlInteraction()
+    }
+
+    func endControlCenterSliderInteraction(delay: TimeInterval = 0.35) {
+        ControlCenterManager.shared.activeSliderModule = nil
+        controlCenterSliderCooldownUntil = Date().addingTimeInterval(delay)
+        isAdjustingControlCenterSlider = false
+        endControlInteraction(delay: delay)
+    }
+
+    var isWithinNowPlayingVolumeSuppression: Bool {
+        guard isExpanded, case .nowPlaying = displayedContent else { return false }
+        return NowPlayingViewModel.shared.isVolumeExpanded || isAdjustingNowPlayingVolume || Date() < nowPlayingVolumeCooldownUntil
+    }
+
+    func markNowPlayingVolumeInteraction() {
+        isAdjustingNowPlayingVolume = true
+        nowPlayingVolumeCooldownUntil = Date().addingTimeInterval(0.7)
+        beginControlInteraction()
+    }
+
+    func endNowPlayingVolumeInteraction(delay: TimeInterval = 0.35) {
+        nowPlayingVolumeCooldownUntil = Date().addingTimeInterval(delay)
+        isAdjustingNowPlayingVolume = false
+        endControlInteraction(delay: delay)
+    }
+
+    func refreshSquareMenuBounds(animated: Bool = true) {
+        guard isExpanded, displayedContent == .emptySquareMenu else { return }
+        let screen = ScreenHelper.targetScreen
+        let targetSize = effectiveTargetSize(for: .emptySquareMenu, screen: screen)
+        guard expandedContentSize != targetSize || pillSize != targetSize else { return }
+        windowController?.updateExpandedSize(to: targetSize)
+
+        if animated {
+            withAnimation(selectedExpandAnimation) {
+                expandedContentSize = targetSize
+                pillSize = targetSize
+            }
+        } else {
+            expandedContentSize = targetSize
+            pillSize = targetSize
+        }
+    }
 
     func setHoveringInteractiveScrollZone(_ isHovering: Bool) {
         if isHoveringInteractiveScrollZone != isHovering {
@@ -3215,6 +3368,11 @@ final class NotchViewModel: ObservableObject {
         defer { schedulePromotionOfDeferredAlerts() }
         guard isExpanded, displayedContent == .emptySquareMenu else { return }
         guard !isInteractingWithControl && !isHoveringSlider else { return }
+        if !forceCloseSubpanel && ControlCenterManager.shared.isBusyEditing { return }
+        if forceCloseSubpanel {
+            ControlCenterManager.shared.exitEditMode()
+            windowController?.setKeyFocus(false)
+        }
 
         // If the user is inside the Desktops Management subpanel and swipes right,
         // navigate back to the Quick Action radial dial instead of closing the menu.
@@ -3435,46 +3593,47 @@ final class NotchViewModel: ObservableObject {
                 collapseToIdleOrCompact()
                 return
             }
-            if currentAlert != nil {
-                dismissCurrentAlert()
-            }
             dismissTimer?.cancel()
             dismissTimer = nil
+            hoverExitTimer?.cancel()
+            hoverExitTimer = nil
+            cleanupWorkItem?.cancel()
+            cleanupWorkItem = nil
+            compactSwapWorkItem?.cancel()
+            compactSwapWorkItem = nil
+            pendingTransitionTarget = nil
+            pendingTransitionExpand = false
+            alertTriggeredWhileExpanded = false
+            contentBeforeSquareMenu = nil
+            isShowingSpacesSubpanel = false
+            ControlCenterManager.shared.exitEditMode()
+            windowController?.setKeyFocus(false)
+            VolumeHUDViewModel.shared.isAudioRouteExpanded = false
+            NowPlayingViewModel.shared.isAudioRouteExpanded = false
+            NowPlayingViewModel.shared.isVolumeExpanded = false
             currentAlert = nil
+            hasActiveContent = true
+            isExpanded = true
+            isCompactWingsSwappingOut = false
             updateExpandedInPlace(to: .cameraMirror)
             return
         }
 
+        dismissTimer?.cancel()
+        dismissTimer = nil
+        hoverExitTimer?.cancel()
+        hoverExitTimer = nil
+        alertTriggeredWhileExpanded = false
+        currentAlert = nil
         expandFromIdleOrCompact(for: .cameraMirror)
     }
 
     func toggleFocusMode() {
         guard isNotchEnabled && !isScreenLocked else { return }
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-        simulatedFocusState.toggle()
-        let newState = simulatedFocusState
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let script = """
-            tell application "System Events"
-                tell its application process "ControlCenter"
-                    set focusButtons to (every menu bar item of menu bar 1 whose description contains "Focus" or description contains "Odak" or description contains "Do Not Disturb" or description contains "Rahatsız")
-                    if (count of focusButtons) > 0 then
-                        click item 1 of focusButtons
-                    end if
-                end tell
-            end tell
-            """
-            if let appleScript = NSAppleScript(source: script) {
-                var errorDict: NSDictionary?
-                appleScript.executeAndReturnError(&errorDict)
-            }
-        }
-
-        handleIncoming(.focusChanged(newState))
+        ControlCenterManager.shared.toggleFocusInPlace(viewModel: self)
     }
 
-    // MARK: - Spotify Permission Dialog Toggle (Option + Shift + S Test HotKey)
+    // MARK: - Spotify Permission Dialog Toggle
 
     func toggleSpotifyPermissionDialog() {
         guard isNotchEnabled && !isScreenLocked else { return }
@@ -3571,9 +3730,11 @@ final class NotchViewModel: ObservableObject {
     // MARK: - Mission Control Suspension (Closing Animation on Enter, Opening Animation on Exit)
 
     @Published private(set) var isMissionControlSuspended: Bool = false
+    private var wasShowingCameraMirrorBeforeMissionControl: Bool = false
 
     func onMissionControlEntered() {
         guard !isMissionControlSuspended else { return }
+        wasShowingCameraMirrorBeforeMissionControl = isExpanded && (displayedContent == .cameraMirror || currentAlert == .cameraMirror)
         isMissionControlSuspended = true
 
         hoverExitTimer?.cancel()
@@ -3597,6 +3758,8 @@ final class NotchViewModel: ObservableObject {
     func onMissionControlExited() {
         guard isMissionControlSuspended else { return }
         isMissionControlSuspended = false
+        let restoreCameraMirror = wasShowingCameraMirrorBeforeMissionControl
+        wasShowingCameraMirrorBeforeMissionControl = false
 
         cleanupWorkItem?.cancel()
         cleanupWorkItem = nil
@@ -3621,6 +3784,9 @@ final class NotchViewModel: ObservableObject {
 
         if let step = activeOnboardingStep {
             presentOnboarding(step: step)
+        } else if restoreCameraMirror {
+            expandFromIdleOrCompact(for: .cameraMirror)
+            CameraCaptureManager.shared.checkPermissionAndStart()
         } else if let active = activeLiveActivity {
             emergeCompactFromIdle(for: active)
         } else {
@@ -3661,6 +3827,7 @@ final class NotchViewModel: ObservableObject {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
         } else {
             // Hide notch completely into the physical cutout
+            wasShowingCameraMirrorBeforeMissionControl = false
             isNotchTemporarilyHidden = true
             hideCompletely()
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
@@ -3721,34 +3888,49 @@ final class NotchViewModel: ObservableObject {
         }
 
         if let event = CalendarManager.shared.activeOrNextEvent {
-            let content = NotchState.ContentType.calendarEvent(event)
-            if isExpanded {
-                dismissTimer?.cancel()
-                dismissTimer = nil
-                currentAlert = nil
-                updateExpandedInPlace(to: content)
-            } else {
-                expandFromIdleOrCompact(for: content)
-            }
+            presentCalendarCard(event)
             return
         }
 
-        // If no active/upcoming event is detected in EventKit, request access or simulate
-        if !CalendarManager.shared.hasAccess {
-            CalendarManager.shared.requestAccess { [weak self] granted in
-                guard granted, let self else { return }
-                if let next = CalendarManager.shared.activeOrNextEvent {
-                    self.expandFromIdleOrCompact(for: .calendarEvent(next))
-                }
+        if CalendarManager.shared.hasAccess {
+            CalendarManager.shared.fetchEvents { [weak self] in
+                guard let self else { return }
+                self.presentBestAvailableCalendarCard()
+            }
+        } else if CalendarManager.shared.authorizationStatus == .notDetermined {
+            CalendarManager.shared.requestAccess { [weak self] _ in
+                guard let self else { return }
+                self.presentBestAvailableCalendarCard()
             }
         } else {
-            CalendarManager.shared.fetchEvents()
-            if let first = CalendarManager.shared.todayEvents.first {
-                expandFromIdleOrCompact(for: .calendarEvent(first))
-            } else {
-                let dummy = CalendarManager.shared.simulateUpcomingMeeting(minutesUntilStart: 10)
-                expandFromIdleOrCompact(for: .calendarEvent(dummy))
+            CalendarManager.shared.fetchEvents { [weak self] in
+                guard let self else { return }
+                self.presentBestAvailableCalendarCard()
             }
+        }
+    }
+
+    private func presentBestAvailableCalendarCard() {
+        if let event = CalendarManager.shared.activeOrNextEvent ?? CalendarManager.shared.todayEvents.first {
+            presentCalendarCard(event)
+        } else if let reminder = CalendarManager.shared.todayReminders.first {
+            presentCalendarCard(reminder)
+        } else if CalendarManager.shared.hasAccess {
+            presentCalendarCard(.emptySchedule())
+        } else {
+            presentCalendarCard(.accessRequired())
+        }
+    }
+
+    private func presentCalendarCard(_ item: CalendarEventItem) {
+        let content = NotchState.ContentType.calendarEvent(item)
+        if isExpanded {
+            dismissTimer?.cancel()
+            dismissTimer = nil
+            currentAlert = nil
+            updateExpandedInPlace(to: content)
+        } else {
+            expandFromIdleOrCompact(for: content)
         }
     }
 
@@ -3811,6 +3993,61 @@ final class NotchViewModel: ObservableObject {
     func simulateHotspotLowBattery() {
         let dummy = HotspotManager.shared.simulateLowBattery(batteryLevel: 15)
         handleIncoming(.hotspotLowBattery(dummy))
+    }
+
+    // MARK: - Shortcuts Dynamic Island Live Activity & HUD
+
+    func presentShortcutExecution(_ item: ShortcutExecutionItem) {
+        guard isNotchEnabled && !isScreenLocked else { return }
+        if isNotchTemporarilyHidden {
+            isNotchTemporarilyHidden = false
+        }
+        hoverExitTimer?.cancel()
+        hoverExitTimer = nil
+
+        let live = NotchState.ContentType.shortcutRunning(item)
+        if displayedContent == .emptySquareMenu || currentAlert == .emptySquareMenu {
+            ControlCenterManager.shared.exitEditMode()
+            windowController?.setKeyFocus(false)
+            dismissTimer?.cancel()
+            dismissTimer = nil
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                currentAlert = nil
+            }
+            isExplicitUtilitySession = false
+            isHovered = false
+            contentBeforeSquareMenu = nil
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.70)) {
+                activeShortcutActivity = live
+            }
+            updateLiveActivityRetentionTimer(for: live, kind: .shortcut)
+            transitionThroughCutout(to: live, expand: false)
+        } else {
+            handleIncoming(live)
+        }
+    }
+
+    func completeShortcutExecution(_ item: ShortcutExecutionItem, nextRunning: ShortcutExecutionItem? = nil) {
+        liveActivityRetentionTimers[.shortcut]?.cancel()
+        liveActivityRetentionTimers[.shortcut] = nil
+
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.76)) {
+            activeShortcutActivity = nextRunning.map { .shortcutRunning($0) }
+        }
+        guard isNotchEnabled && !isScreenLocked else { return }
+        handleIncoming(.shortcutCompleted(item))
+    }
+
+    func endShortcutExecution(nextRunning: ShortcutExecutionItem? = nil) {
+        if let nextRunning {
+            handleIncoming(.shortcutRunning(nextRunning))
+        } else {
+            endLiveActivity(ofKind: .shortcut)
+        }
+    }
+
+    func cancelShortcutExecution(id: UUID) {
+        ShortcutsWidgetManager.shared.cancelShortcut(id: id)
     }
 
     /// Delegates key window activation to the window controller for keyboard input modals.

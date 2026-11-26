@@ -113,6 +113,12 @@ struct NotchSizeCalculator {
         } else if case .quickReminderSaved = content {
             hPadding = 52.0
             minWidth = max(baseNotchWidth + 50.0, 300.0)
+        } else if case .shortcutRunning = content {
+            hPadding = 52.0
+            minWidth = max(baseNotchWidth + 56.0, 324.0)
+        } else if case .shortcutCompleted(let item) = content {
+            hPadding = 52.0
+            minWidth = max(baseNotchWidth + 54.0, item.trimmedOutput != nil ? 356.0 : 300.0)
         } else if case .scribble = content {
             hPadding = 30.0
             minWidth = max(baseNotchWidth + 60.0, 380.0)
@@ -142,10 +148,12 @@ struct NotchSizeCalculator {
             minWidth = max(compactWidth + 44.0, 348.0)
         } else if case .emptySquareMenu = content {
             let metrics = QuickActionMenuGeometryEngine.calculate(screen: screen)
+            let canvasMaxWidth = NotchPositionCalculator.fixedCanvasFrame(for: screen).width - 8.0
+            let effectiveMaxWidth = min(canvasMaxWidth, screen.frame.width * 0.70)
             hPadding = 0.0
             minWidth = metrics.totalBodyWidth
-            let menuHeight = isFloating ? metrics.floatingBodyHeight : (metrics.totalBodyHeight + topCutoutHeight)
-            let clampedWidth = min(maxWidth, max(minWidth, rawWidth + hPadding))
+            let menuHeight = isFloating ? metrics.floatingBodyHeight : metrics.totalPanelHeight
+            let clampedWidth = min(effectiveMaxWidth, max(minWidth, rawWidth + hPadding))
             return CGSize(width: ceil(clampedWidth), height: ceil(menuHeight))
         } else if case .cameraMirror = content {
             hPadding = 0.0
@@ -203,6 +211,8 @@ struct NotchSizeCalculator {
                 let deviceCount = max(1, AudioDeviceManager.shared.outputDevices.count)
                 let drawerHeight = min(CGFloat(deviceCount) * 38.0 + 48.0, 190.0)
                 return (baseRaw, normalBodyHeight + drawerHeight)
+            } else if NowPlayingViewModel.shared.isVolumeExpanded {
+                return (baseRaw, normalBodyHeight + 70.0)
             } else {
                 return (baseRaw, normalBodyHeight)
             }
@@ -349,10 +359,10 @@ struct NotchSizeCalculator {
             let headerWidth = min(measureText(screenName, font: screenFont), 250)
             let bottomRowW: CGFloat = 22 + 10 + 140 + 10 + 28 // 210pt
             let raw = max(headerWidth, bottomRowW)
-            return (raw, 52)
+            return (raw, 56)
 
         // ── Keyboard Brightness HUD (Apple-grade keyboard header + icon/progress/level) ──
-        // Height: 52pt below cutout (2-row layout). Width adapts to localized header.
+        // Height: 56pt below cutout (2-row layout). Width adapts to localized header.
         case .keyboardBrightnessChange:
             let titleFont = NSFont.systemFont(ofSize: 12, weight: .medium)
             let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
@@ -360,7 +370,7 @@ struct NotchSizeCalculator {
             let headerWidth = min(measureText(title, font: titleFont), 250)
             let bottomRowW: CGFloat = 22 + 10 + 140 + 10 + 28 // 210pt
             let raw = max(headerWidth, bottomRowW)
-            return (raw, 52)
+            return (raw, 56)
 
         // ── Screen Recording Live Activity ──────────────────────────────────────────
         // Height: 48pt below cutout.
@@ -414,6 +424,22 @@ struct NotchSizeCalculator {
         case .quickReminderSaved(let title):
             let titleW = measureText(title.isEmpty ? "Yeni Anımsatıcı" : title, font: titleFont)
             let raw = max(260.0, min(titleW + 120.0, 360.0))
+            return (raw, 52)
+
+        // ── Shortcuts Live Activity & Completion HUD ──────────────────────────────
+        case .shortcutRunning(let item):
+            let titleW = measureText(item.name, font: titleFont)
+            let raw = max(276.0, min(titleW + 148.0, 360.0))
+            return (raw, 52)
+
+        case .shortcutCompleted(let item):
+            let titleW = measureText(item.name, font: titleFont)
+            if let output = item.trimmedOutput {
+                let outW = measureText(String(output.prefix(52)), font: subtitleFont)
+                let raw = max(316.0, min(max(titleW + 170.0, outW + 64.0), 400.0))
+                return (raw, 84)
+            }
+            let raw = max(260.0, min(titleW + 124.0, 360.0))
             return (raw, 52)
 
         // ── Accessibility Permission Action Card ─────────────────────────────────
@@ -505,7 +531,13 @@ struct NotchSizeCalculator {
 
         // ── Calendar Event (Live Activity Card) ────────────────────────────────────
         case .calendarEvent(let event):
-            let hasNext = CalendarManager.shared.todayEvents.contains { $0.id != event.id && $0.startDate > event.startDate }
+            if event.isPlaceholder {
+                let titleW = measureText(event.title, font: titleFont)
+                let noteW = measureText(event.notes ?? "", font: subtitleFont) + 28.0
+                let rawWidth = max(372.0, min(max(titleW, noteW) + 56.0, 440.0))
+                return (rawWidth, 124.0)
+            }
+            let hasNext = (CalendarManager.shared.nextItem(after: event) != nil)
             let bodyHeight: CGFloat = hasNext ? 146.0 : 122.0
             let titleW = measureText(event.title, font: titleFont)
             let badgeFont = NSFont.systemFont(ofSize: 11, weight: .bold)
@@ -554,26 +586,53 @@ struct NotchSizeCalculator {
     }
 }
 
-// MARK: - Quick Action Menu Geometry & Spacing Engine (Apple HIG Dynamic Bounds)
+// MARK: - Quick Action Menu / iOS 26 Control Center Geometry Engine (Concentric Dynamic Bounds)
 
 @MainActor
 struct QuickActionMenuMetrics {
-    let boxSize: CGFloat
-    let buttonSize: CGFloat
-    let circleRadius: CGFloat
+    let cellSize: CGFloat
+    let gridSpacing: CGFloat
+    let columnCount: Int
+    let rowCount: Int
+    let gridWidth: CGFloat
+    let gridViewportWidth: CGFloat
+    let needsHorizontalScroll: Bool
+    let gridContentHeight: CGFloat
+    let gridViewportHeight: CGFloat
+    let needsVerticalScroll: Bool
+    let horizontalInnerPadding: CGFloat
+    let headerAreaHeight: CGFloat
+    let bottomInnerPadding: CGFloat
+    let outerBottomCornerRadius: CGFloat
+    let boxSize: CGFloat // Legacy alias for spaces subpanel width/height
+    let bodyWidth: CGFloat
     let horizontalPadding: CGFloat
+    let topCutoutHeight: CGFloat
+    let usesNotchLevelToolbar: Bool
     let topClearanceBelowCutout: CGFloat
     let floatingTopPadding: CGFloat
     let bottomPadding: CGFloat
     let totalBodyWidth: CGFloat
     let totalBodyHeight: CGFloat
     let floatingBodyHeight: CGFloat
+
+    var totalPanelHeight: CGFloat {
+        topCutoutHeight + totalBodyHeight
+    }
 }
 
 @MainActor
 struct QuickActionMenuGeometryEngine {
 
-    /// Standard Apple Control Center squircle icon dimension (46 × 46 pt)
+    /// iOS 26 1x1 cell dimension (56 x 56 pt) & 10pt grid spacing.
+    static let standardCellSize: CGFloat = 56.0
+    static let gridSpacing: CGFloat = 10.0
+    static let baseColumnCount: Int = 6
+    static let minimumGridWidth: CGFloat = CGFloat(baseColumnCount) * standardCellSize + CGFloat(baseColumnCount - 1) * gridSpacing // 386.0 pt
+    static let innerSideMargin: CGFloat = 16.0
+    static let outerBottomCornerRadius: CGFloat = 40.0 // 24pt (2x2 corner) + 16pt inset = exact concentricity
+
+    /// Standard Apple Control Center squircle icon dimension (kept for catalog compatibility)
     static let standardIconSize: CGFloat = 46.0
 
     /// Computes full dynamic geometry, margins, and proportional spacing using the active target screen.
@@ -591,26 +650,97 @@ struct QuickActionMenuGeometryEngine {
         pageCount: Int = 1
     ) -> QuickActionMenuMetrics {
         let isFloating = NotchPositionCalculator.isFloatingCapsule(for: screen)
-        let boxSize: CGFloat = 260.0
-        let buttonSize: CGFloat = standardIconSize // 46.0
-        let circleRadius: CGFloat = 80.0
+        let manager = ControlCenterManager.shared
+        let viewModel = NotchViewModel.shared
+        let isShowingSpaces = viewModel?.isShowingSpacesSubpanel ?? false
+        let isShowingCatalog = manager.isCatalogPresented
+        let isEditMode = manager.isEditMode
 
-        let topEarRadius: CGFloat = 18.0
-        let totalWidth: CGFloat = isFloating ? boxSize : (boxSize + (topEarRadius * 2.0))
-        let totalBodyHeight: CGFloat = boxSize
-        let floatingBodyHeight: CGFloat = boxSize
+        let topEarRadius: CGFloat = 14.0
+        let topCutoutHeight: CGFloat = isFloating ? 0.0 : NotchPositionCalculator.effectiveNotchHeight(for: screen)
+        let usesNotchLevelToolbar: Bool = !isFloating && !isEditMode && !isShowingCatalog && !isShowingSpaces
+        let topClearanceBelowCutout: CGFloat = isFloating ? 12.0 : (usesNotchLevelToolbar ? 6.0 : 8.0)
+        let headerBarHeight: CGFloat = usesNotchLevelToolbar ? 0.0 : (isEditMode ? 32.0 : 26.0)
+        let headerBottomSpacing: CGFloat = usesNotchLevelToolbar ? 0.0 : 6.0
+        let headerAreaHeight: CGFloat = topClearanceBelowCutout + headerBarHeight + headerBottomSpacing
+        let bottomInnerPadding: CGFloat = innerSideMargin // 16.0 pt
+
+        let cols = max(ControlGridLayoutEngine.minimumColumnCount, manager.occupiedColumnCount)
+        let rows = max(1, manager.occupiedRowCount)
+
+        let rawGridWidth = CGFloat(cols) * standardCellSize + CGFloat(max(0, cols - 1)) * gridSpacing
+        let rawGridHeight = CGFloat(rows) * standardCellSize + CGFloat(max(0, rows - 1)) * gridSpacing
+
+        let canvasWidth = NotchPositionCalculator.fixedCanvasFrame(for: screen).width
+        let maxPanelWidthFromScreen = min(screen.visibleFrame.width * 0.68, canvasWidth - 24.0)
+        let chromeHorizontalOverhead = (isFloating ? 0.0 : (topEarRadius * 2.0)) + (innerSideMargin * 2.0)
+        let maxGridViewportWidth = max(minimumGridWidth, floor(maxPanelWidthFromScreen - chromeHorizontalOverhead))
+
+        let cutoutHeight = isFloating ? NotchPositionCalculator.floatingTopOffset(for: screen) : NotchPositionCalculator.effectiveNotchHeight(for: screen)
+        let maxTotalHeightFromScreen = min(max(screen.visibleFrame.height * 0.56, 390.0), 540.0)
+        let maxGridViewportHeight = max(220.0, floor(maxTotalHeightFromScreen - cutoutHeight - headerAreaHeight - bottomInnerPadding))
+
+        let gridViewportWidth: CGFloat
+        let needsHorizontalScroll: Bool
+        let gridViewportHeight: CGFloat
+        let needsVerticalScroll: Bool
+        let bodyWidth: CGFloat
+        let totalBodyHeight: CGFloat
+
+        if isShowingSpaces {
+            let spacesGridW: CGFloat = 254.0
+            gridViewportWidth = spacesGridW
+            needsHorizontalScroll = false
+            gridViewportHeight = 220.0
+            needsVerticalScroll = false
+            bodyWidth = spacesGridW + (innerSideMargin * 2.0)
+            totalBodyHeight = 304.0
+        } else if isShowingCatalog {
+            let catalogBodyW = max(440.0, min(520.0, maxGridViewportWidth + (innerSideMargin * 2.0)))
+            let catalogBodyH = min(386.0, max(320.0, floor(maxTotalHeightFromScreen - cutoutHeight)))
+            gridViewportWidth = catalogBodyW - (innerSideMargin * 2.0)
+            needsHorizontalScroll = false
+            gridViewportHeight = max(240.0, catalogBodyH - headerAreaHeight - bottomInnerPadding)
+            needsVerticalScroll = false
+            bodyWidth = catalogBodyW
+            totalBodyHeight = catalogBodyH
+        } else {
+            needsHorizontalScroll = rawGridWidth > (maxGridViewportWidth + 1.0)
+            gridViewportWidth = min(rawGridWidth, maxGridViewportWidth)
+            needsVerticalScroll = rawGridHeight > (maxGridViewportHeight + 1.0)
+            gridViewportHeight = min(rawGridHeight, maxGridViewportHeight)
+            bodyWidth = gridViewportWidth + (innerSideMargin * 2.0)
+            totalBodyHeight = headerAreaHeight + gridViewportHeight + bottomInnerPadding
+        }
+
+        let totalWidth: CGFloat = isFloating ? bodyWidth : (bodyWidth + (topEarRadius * 2.0))
 
         return QuickActionMenuMetrics(
-            boxSize: boxSize,
-            buttonSize: buttonSize,
-            circleRadius: circleRadius,
+            cellSize: standardCellSize,
+            gridSpacing: gridSpacing,
+            columnCount: cols,
+            rowCount: rows,
+            gridWidth: rawGridWidth,
+            gridViewportWidth: gridViewportWidth,
+            needsHorizontalScroll: needsHorizontalScroll,
+            gridContentHeight: rawGridHeight,
+            gridViewportHeight: gridViewportHeight,
+            needsVerticalScroll: needsVerticalScroll,
+            horizontalInnerPadding: innerSideMargin,
+            headerAreaHeight: headerAreaHeight,
+            bottomInnerPadding: bottomInnerPadding,
+            outerBottomCornerRadius: outerBottomCornerRadius,
+            boxSize: bodyWidth,
+            bodyWidth: bodyWidth,
             horizontalPadding: isFloating ? 0.0 : topEarRadius,
-            topClearanceBelowCutout: 0.0,
+            topCutoutHeight: topCutoutHeight,
+            usesNotchLevelToolbar: usesNotchLevelToolbar,
+            topClearanceBelowCutout: topClearanceBelowCutout,
             floatingTopPadding: 0.0,
-            bottomPadding: 0.0,
+            bottomPadding: bottomInnerPadding,
             totalBodyWidth: totalWidth,
             totalBodyHeight: totalBodyHeight,
-            floatingBodyHeight: floatingBodyHeight
+            floatingBodyHeight: totalBodyHeight
         )
     }
 }

@@ -50,8 +50,16 @@ struct AudioVisualizerView: View {
         isCompact ? 16 : 18
     }
 
+    private var trackSeed: Int {
+        if let track = trackInfo {
+            return abs(track.title.hashValue ^ track.artist.hashValue)
+        }
+        return 42
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isPlaying)) { timeline in
+        let seed = trackSeed
+        TimelineView(.animation(minimumInterval: isCompact ? (1.0 / 30.0) : (1.0 / 45.0), paused: !isPlaying)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(0..<4, id: \.self) { index in
@@ -59,38 +67,32 @@ struct AudioVisualizerView: View {
                         .fill(tint.opacity(isPlaying ? 0.96 : 0.45))
                         .frame(
                             width: barWidth,
-                            height: barHeight(for: index, time: t)
-                        )
-                        .shadow(
-                            color: tint.opacity(isPlaying ? 0.40 : 0.0),
-                            radius: isCompact ? 1.5 : 2.5,
-                            x: 0,
-                            y: 0
+                            height: barHeight(for: index, time: t, seed: seed)
                         )
                 }
             }
+            .shadow(
+                color: isPlaying ? tint.opacity(0.40) : .clear,
+                radius: isPlaying ? (isCompact ? 1.5 : 2.5) : 0.0,
+                x: 0,
+                y: 0
+            )
         }
         .frame(width: totalWidth, height: totalHeight)
         .animation(.spring(response: 0.30, dampingFraction: 0.75), value: isPlaying)
     }
 
-    private func barHeight(for index: Int, time: TimeInterval) -> CGFloat {
+    private func barHeight(for index: Int, time: TimeInterval, seed: Int) -> CGFloat {
         guard isPlaying else {
             return pausedHeights[index]
         }
-        let energy = barEnergy(for: index, time: time)
+        let energy = barEnergy(for: index, time: time, seed: seed)
         let minH: CGFloat = isCompact ? 3.0 : 3.2
         let maxH = maxHeights[index]
         return minH + CGFloat(energy) * (maxH - minH)
     }
 
-    private func barEnergy(for index: Int, time: TimeInterval) -> Double {
-        let seed: Int
-        if let track = trackInfo {
-            seed = abs(track.title.hashValue ^ track.artist.hashValue)
-        } else {
-            seed = 42
-        }
+    private func barEnergy(for index: Int, time: TimeInterval, seed: Int) -> Double {
 
         // Upbeat tempo tracking: energetic modern tempo range (114 to 148 BPM)
         let tempo = 114.0 + Double(seed % 35)

@@ -225,7 +225,9 @@ final class DownloadObserver: ObservableObject {
             items.sort { $0.startDate < $1.startDate }
 
             DispatchQueue.main.async {
-                self.activeDownloads = items
+                if self.activeDownloads != items {
+                    self.activeDownloads = items
+                }
                 self.updatePollingState(hasActiveDownloads: !items.isEmpty)
             }
         }
@@ -495,9 +497,11 @@ final class DownloadObserver: ObservableObject {
 
     private func updatePollingState(hasActiveDownloads: Bool) {
         if hasActiveDownloads && pollTimer == nil {
-            pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 self?.scanDownloadsDirectory()
             }
+            timer.tolerance = 0.15
+            pollTimer = timer
         } else if !hasActiveDownloads && pollTimer != nil {
             pollTimer?.invalidate()
             pollTimer = nil

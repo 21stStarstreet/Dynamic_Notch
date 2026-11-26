@@ -110,7 +110,9 @@ final class ExternalDriveManager: ObservableObject {
             drives.append(item)
         }
 
-        self.mountedDrives = drives
+        if self.mountedDrives != drives {
+            self.mountedDrives = drives
+        }
     }
 
     // MARK: - Observers

@@ -7,6 +7,7 @@
 
 import AppKit
 import Combine
+import ImageIO
 import UniformTypeIdentifiers
 
 final class ClipboardObserver: ObservableObject {
@@ -99,7 +100,8 @@ final class ClipboardObserver: ObservableObject {
         let stringValue: String?
     }
 
-    private var pollingTimer: AnyCancellable?
+    private var pollingTimer: DispatchSourceTimer?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var lastChangeCount: Int = 0
     private var isInternalCopy: Bool = false
     private let maxItems: Int = 8
@@ -115,22 +117,49 @@ final class ClipboardObserver: ObservableObject {
                 lastChangeCount = NSPasteboard.general.changeCount
             }
         }
+        setupDisplaySleepObservers()
         startMonitoring()
     }
 
     deinit {
         stopMonitoring()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     // MARK: - Monitoring Engine
 
+    private func setupDisplaySleepObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.stopMonitoring()
+        }
+        let wakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.startMonitoring()
+        }
+        workspaceObservers.append(contentsOf: [sleepObs, wakeObs])
+    }
+
     func startMonitoring() {
         pollingTimer?.cancel()
-        pollingTimer = Timer.publish(every: 0.45, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.inspectPasteboard()
-            }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(150))
+        timer.setEventHandler { [weak self] in
+            self?.inspectPasteboard()
+        }
+        timer.resume()
+        pollingTimer = timer
     }
 
     func stopMonitoring() {
@@ -238,6 +267,54 @@ final class ClipboardObserver: ObservableObject {
         }
     }
 
+    private static func makePreviewThumbnail(
+        url: URL? = nil,
+        data: Data? = nil,
+        fallbackImage: NSImage? = nil,
+        maxPixelSize: Int = 720
+    ) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+
+        let source: CGImageSource?
+        if let url {
+            source = CGImageSourceCreateWithURL(url as CFURL, nil)
+        } else if let data {
+            source = CGImageSourceCreateWithData(data as CFData, nil)
+        } else {
+            source = nil
+        }
+
+        if let source, let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(cgImage.width) / 2.0, height: CGFloat(cgImage.height) / 2.0))
+        }
+
+        guard let fallbackImage else { return nil }
+        let origSize = fallbackImage.size
+        guard origSize.width > 0, origSize.height > 0 else { return fallbackImage }
+        let maxPt = CGFloat(maxPixelSize) / 2.0
+        let scale = min(maxPt / origSize.width, maxPt / origSize.height, 1.0)
+        if scale >= 0.99 {
+            return fallbackImage
+        }
+        let targetSize = NSSize(width: max(1, origSize.width * scale), height: max(1, origSize.height * scale))
+        let downsampled = NSImage(size: targetSize)
+        downsampled.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        fallbackImage.draw(
+            in: NSRect(origin: .zero, size: targetSize),
+            from: NSRect(origin: .zero, size: origSize),
+            operation: .copy,
+            fraction: 1.0
+        )
+        downsampled.unlockFocus()
+        return downsampled
+    }
+
     private func processSnapshot(_ snapshot: PasteboardSnapshot) {
         var createdItem: ClipboardItem? = nil
 
@@ -265,9 +342,7 @@ final class ClipboardObserver: ObservableObject {
                 var thumbnail: NSImage? = nil
                 let imageExtensions = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"]
                 if imageExtensions.contains(firstURL.pathExtension.lowercased()) {
-                    if let fileImage = NSImage(contentsOf: firstURL) {
-                        thumbnail = fileImage
-                    }
+                    thumbnail = Self.makePreviewThumbnail(url: firstURL)
                 }
 
                 createdItem = ClipboardItem(
@@ -312,9 +387,8 @@ final class ClipboardObserver: ObservableObject {
                 icon.size = NSSize(width: 128, height: 128)
                 var thumbnail: NSImage? = nil
                 let imageExtensions = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"]
-                if imageExtensions.contains(firstURL.pathExtension.lowercased()),
-                   let fileImage = NSImage(contentsOf: firstURL) {
-                    thumbnail = fileImage
+                if imageExtensions.contains(firstURL.pathExtension.lowercased()) {
+                    thumbnail = Self.makePreviewThumbnail(url: firstURL)
                 }
 
                 createdItem = ClipboardItem(
@@ -331,12 +405,13 @@ final class ClipboardObserver: ObservableObject {
             let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
             let size = image.size
             let detail = "\(Int(size.width)) × \(Int(size.height))"
+            let previewThumb = Self.makePreviewThumbnail(data: snapshot.imageData, fallbackImage: image) ?? image
 
             createdItem = ClipboardItem(
                 type: .image,
                 displayName: isTurkish ? "Görüntü" : "Image",
                 detailText: detail,
-                preview: image,
+                preview: previewThumb,
                 rawContent: image
             )
         }

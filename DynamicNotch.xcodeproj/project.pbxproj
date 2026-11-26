@@ -151,10 +151,16 @@
 		C10B0BF01001000100000004 /* QuickReminderHotKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0BF01001000100000003 /* QuickReminderHotKeyManager.swift */; };
 		C10B0BF01001000100000006 /* QuickReminderComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0BF01001000100000005 /* QuickReminderComposerView.swift */; };
 		C10B0BF01001000100000008 /* QuickReminderSavedAlertView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0BF01001000100000007 /* QuickReminderSavedAlertView.swift */; };
-		C10B0C101001000100000002 /* SpotifyPermissionHotKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C101001000100000001 /* SpotifyPermissionHotKeyManager.swift */; };
 		C10B0C201001000100000002 /* ScribbleRecognitionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C201001000100000001 /* ScribbleRecognitionEngine.swift */; };
 		C10B0C201001000100000004 /* ScribbleCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C201001000100000003 /* ScribbleCanvasView.swift */; };
 		C10B0C201001000100000006 /* ScribbleHotKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C201001000100000005 /* ScribbleHotKeyManager.swift */; };
+		C10B0C301001000100000002 /* ControlCenterModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C301001000100000001 /* ControlCenterModels.swift */; };
+		C10B0C301001000100000004 /* ControlGridLayoutEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C301001000100000003 /* ControlGridLayoutEngine.swift */; };
+		C10B0C301001000100000006 /* ControlCenterManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C301001000100000005 /* ControlCenterManager.swift */; };
+		C10B0C301001000100000008 /* ControlCenterGlassStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C301001000100000007 /* ControlCenterGlassStyle.swift */; };
+		C10B0C30100100010000000A /* ControlModuleTileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C301001000100000009 /* ControlModuleTileView.swift */; };
+		C10B0C30100100010000000C /* ControlCenterCatalogSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C30100100010000000B /* ControlCenterCatalogSheet.swift */; };
+		C10B0C30100100010000000E /* ControlCenterGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10B0C30100100010000000D /* ControlCenterGridView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -304,10 +310,16 @@
 		C10B0BF01001000100000003 /* QuickReminderHotKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReminderHotKeyManager.swift; sourceTree = "<group>"; };
 		C10B0BF01001000100000005 /* QuickReminderComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReminderComposerView.swift; sourceTree = "<group>"; };
 		C10B0BF01001000100000007 /* QuickReminderSavedAlertView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReminderSavedAlertView.swift; sourceTree = "<group>"; };
-		C10B0C101001000100000001 /* SpotifyPermissionHotKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyPermissionHotKeyManager.swift; sourceTree = "<group>"; };
 		C10B0C201001000100000001 /* ScribbleRecognitionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribbleRecognitionEngine.swift; sourceTree = "<group>"; };
 		C10B0C201001000100000003 /* ScribbleCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribbleCanvasView.swift; sourceTree = "<group>"; };
 		C10B0C201001000100000005 /* ScribbleHotKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScribbleHotKeyManager.swift; sourceTree = "<group>"; };
+		C10B0C301001000100000001 /* ControlCenterModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlCenterModels.swift; sourceTree = "<group>"; };
+		C10B0C301001000100000003 /* ControlGridLayoutEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlGridLayoutEngine.swift; sourceTree = "<group>"; };
+		C10B0C301001000100000005 /* ControlCenterManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlCenterManager.swift; sourceTree = "<group>"; };
+		C10B0C301001000100000007 /* ControlCenterGlassStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlCenterGlassStyle.swift; sourceTree = "<group>"; };
+		C10B0C301001000100000009 /* ControlModuleTileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlModuleTileView.swift; sourceTree = "<group>"; };
+		C10B0C30100100010000000B /* ControlCenterCatalogSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlCenterCatalogSheet.swift; sourceTree = "<group>"; };
+		C10B0C30100100010000000D /* ControlCenterGridView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlCenterGridView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -342,7 +354,6 @@
 				C10B0B5EC001000100000007 /* MediaFavoritesManager.swift */,
 				C10B0B5EC001000100000009 /* SpotifyAPIService.swift */,
 				C10B0B5EC00100010000000B /* AccessibilityPermissionAlertView.swift */,
-				C10B0C101001000100000001 /* SpotifyPermissionHotKeyManager.swift */,
 				E74E3A8C0E6FB1057091804C /* NowPlayingView.swift */,
 				25C9E8B306CA962A0273F0D4 /* NowPlayingViewModel.swift */,
 				C10B0B5EC001000100000005 /* SynchronizedLyricsView.swift */,
@@ -421,8 +432,23 @@
 				C10B0BE01001000100000000 /* QuickNote */,
 				C10B0BF01001000100000000 /* QuickReminder */,
 				C10B0C201001000100000000 /* Scribble */,
+				C10B0C301001000100000000 /* ControlCenter */,
 			);
 			path = Features;
+			sourceTree = "<group>";
+		};
+		C10B0C301001000100000000 /* ControlCenter */ = {
+			isa = PBXGroup;
+			children = (
+				C10B0C301001000100000001 /* ControlCenterModels.swift */,
+				C10B0C301001000100000003 /* ControlGridLayoutEngine.swift */,
+				C10B0C301001000100000005 /* ControlCenterManager.swift */,
+				C10B0C301001000100000007 /* ControlCenterGlassStyle.swift */,
+				C10B0C301001000100000009 /* ControlModuleTileView.swift */,
+				C10B0C30100100010000000B /* ControlCenterCatalogSheet.swift */,
+				C10B0C30100100010000000D /* ControlCenterGridView.swift */,
+			);
+			path = ControlCenter;
 			sourceTree = "<group>";
 		};
 		C10B0C201001000100000000 /* Scribble */ = {
@@ -960,7 +986,6 @@
 				C10B0B5EC001000100000008 /* MediaFavoritesManager.swift in Sources */,
 				C10B0B5EC00100010000000A /* SpotifyAPIService.swift in Sources */,
 				C10B0B5EC00100010000000C /* AccessibilityPermissionAlertView.swift in Sources */,
-				C10B0C101001000100000002 /* SpotifyPermissionHotKeyManager.swift in Sources */,
 				C10B0B5EC001000100000002 /* LyricsModel.swift in Sources */,
 				C10B0B5EC001000100000004 /* LyricsService.swift in Sources */,
 				C10B0B5EC001000100000006 /* SynchronizedLyricsView.swift in Sources */,
@@ -1047,6 +1072,13 @@
 				C10B0C201001000100000002 /* ScribbleRecognitionEngine.swift in Sources */,
 				C10B0C201001000100000004 /* ScribbleCanvasView.swift in Sources */,
 				C10B0C201001000100000006 /* ScribbleHotKeyManager.swift in Sources */,
+				C10B0C301001000100000002 /* ControlCenterModels.swift in Sources */,
+				C10B0C301001000100000004 /* ControlGridLayoutEngine.swift in Sources */,
+				C10B0C301001000100000006 /* ControlCenterManager.swift in Sources */,
+				C10B0C301001000100000008 /* ControlCenterGlassStyle.swift in Sources */,
+				C10B0C30100100010000000A /* ControlModuleTileView.swift in Sources */,
+				C10B0C30100100010000000C /* ControlCenterCatalogSheet.swift in Sources */,
+				C10B0C30100100010000000E /* ControlCenterGridView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

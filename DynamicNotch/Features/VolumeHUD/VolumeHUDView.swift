@@ -6,6 +6,7 @@
 // featuring both Output and Input (Microphone) controls when expanded.
 
 import SwiftUI
+import AppKit
 
 struct VolumeHUDView: View {
 
@@ -20,17 +21,30 @@ struct VolumeHUDView: View {
 
     @State private var isDraggingBar: Bool = false
     @State private var isHoveringBar: Bool = false
+    @State private var localScrubVolume: Float? = nil
+    @State private var hitOutputEdgeHaptic: Bool = false
+    @State private var isHoveringMuteButton: Bool = false
     @State private var isHoveringRouteButton: Bool = false
 
     @State private var isDraggingInputBar: Bool = false
     @State private var isHoveringInputBar: Bool = false
+    @State private var localInputScrubVolume: Float? = nil
+    @State private var hitInputEdgeHaptic: Bool = false
+    @State private var isHoveringInputMuteButton: Bool = false
+
+    private var effectiveOutputVolume: Float {
+        if let localScrubVolume {
+            return min(max(localScrubVolume, 0.0), 1.0)
+        }
+        return isMuted ? 0.0 : min(max(volume, 0.0), 1.0)
+    }
 
     private var isEffectiveMuted: Bool {
-        isMuted || volume <= 0.005
+        effectiveOutputVolume <= 0.005 || (localScrubVolume == nil && isMuted)
     }
 
     private var numericLevel: Int {
-        isEffectiveMuted ? 0 : Int(round(min(max(volume, 0.0), 1.0) * 100))
+        isEffectiveMuted ? 0 : Int(round(effectiveOutputVolume * 100))
     }
 
     private var displayDeviceName: String {
@@ -44,12 +58,19 @@ struct VolumeHUDView: View {
         return trimmed.isEmpty ? "Dahili Mikrofon" : trimmed
     }
 
+    private var effectiveInputVolume: Float {
+        if let localInputScrubVolume {
+            return min(max(localInputScrubVolume, 0.0), 1.0)
+        }
+        return audioManager.isInputMuted ? 0.0 : min(max(audioManager.inputVolume, 0.0), 1.0)
+    }
+
     private var isEffectiveInputMuted: Bool {
-        audioManager.isInputMuted || audioManager.inputVolume <= 0.005
+        effectiveInputVolume <= 0.005 || (localInputScrubVolume == nil && audioManager.isInputMuted)
     }
 
     private var numericInputLevel: Int {
-        isEffectiveInputMuted ? 0 : Int(round(min(max(audioManager.inputVolume, 0.0), 1.0) * 100))
+        isEffectiveInputMuted ? 0 : Int(round(effectiveInputVolume * 100))
     }
 
     var body: some View {
@@ -75,6 +96,23 @@ struct VolumeHUDView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onDisappear {
+            if isDraggingBar || isDraggingInputBar {
+                NotchViewModel.shared?.endControlInteraction()
+            }
+            isDraggingBar = false
+            isHoveringBar = false
+            localScrubVolume = nil
+            hitOutputEdgeHaptic = false
+            isHoveringMuteButton = false
+            isDraggingInputBar = false
+            isHoveringInputBar = false
+            localInputScrubVolume = nil
+            hitInputEdgeHaptic = false
+            isHoveringInputMuteButton = false
+            NotchViewModel.shared?.isHoveringSlider = false
+            LiquidGlassSliderCursor.resetIfPointingHand()
+        }
     }
 
     private var volumeControlsView: some View {
@@ -102,48 +140,80 @@ struct VolumeHUDView: View {
                     audioRouteButton
                 }
 
-                // Output Row: Speaker Icon + Interactive Scrubber Bar + Numeric Level
+                // Output Row: Speaker Icon + Liquid Glass Scrubber Bar + Numeric Level
                 HStack(alignment: .center, spacing: 10) {
                     Button {
+                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
                         onToggleMute?()
                     } label: {
                         Image(systemName: volumeIcon)
                             .font(.system(size: 15.0, weight: .semibold))
-                            .foregroundColor(isEffectiveMuted ? .notchRed : .white)
+                            .foregroundColor(isEffectiveMuted ? .notchRed : .white.opacity(isHoveringMuteButton ? 1.0 : 0.90))
                             .frame(width: 22, alignment: .leading)
+                            .scaleEffect(isHoveringMuteButton ? 1.08 : 1.0)
+                            .animation(.easeOut(duration: 0.14), value: isHoveringMuteButton)
                             .contentTransition(.symbolEffect(.replace))
                     }
                     .buttonStyle(.plain)
+                    .onHover { hovering in
+                        isHoveringMuteButton = hovering
+                        LiquidGlassSliderCursor.setPointingHand(hovering)
+                    }
 
-                    InteractiveVolumeSliderBar(
-                        progress: isEffectiveMuted ? 0.0 : Double(volume),
+                    LiquidGlassTrackBar(
+                        progressFraction: Double(effectiveOutputVolume),
                         tint: isEffectiveMuted ? .notchRed : .white,
-                        backgroundColor: isEffectiveMuted
-                            ? Color.notchRed.opacity(0.28)
-                            : Color.white.opacity(0.18),
-                        isHighlighted: isDraggingBar || isHoveringBar,
-                        onScrub: { newLevel in
-                            isDraggingBar = true
-                            NotchViewModel.shared?.beginControlInteraction()
-                            onSetVolume?(newLevel)
+                        isHovering: isHoveringBar,
+                        isDragging: isDraggingBar,
+                        theme: .darkNotch,
+                        metrics: .standard,
+                        troughColorOverride: isEffectiveMuted ? Color.notchRed.opacity(0.22) : nil,
+                        onDragChanged: { fraction in
+                            if !isDraggingBar {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                    isDraggingBar = true
+                                }
+                                NotchViewModel.shared?.beginControlInteraction()
+                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                            }
+                            if fraction <= 0.001 || fraction >= 0.999 {
+                                if !hitOutputEdgeHaptic {
+                                    hitOutputEdgeHaptic = true
+                                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                }
+                            } else {
+                                hitOutputEdgeHaptic = false
+                            }
+                            let clamped = Float(fraction)
+                            localScrubVolume = clamped
+                            onSetVolume?(clamped)
                         },
-                        onScrubEnded: {
-                            isDraggingBar = false
+                        onDragEnded: { fraction in
+                            let clamped = Float(fraction)
+                            onSetVolume?(clamped)
+                            localScrubVolume = nil
+                            hitOutputEdgeHaptic = false
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                isDraggingBar = false
+                            }
                             NotchViewModel.shared?.endControlInteraction()
+                            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
                         }
                     )
-                    .frame(height: 16)
+                    .frame(height: 18)
                     .onHover { hovering in
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
                             isHoveringBar = hovering
                         }
                         NotchViewModel.shared?.isHoveringSlider = hovering
+                        LiquidGlassSliderCursor.setPointingHand(hovering)
                     }
 
                     Text("\(numericLevel)")
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundColor(isEffectiveMuted ? .notchRed : .gray)
+                        .foregroundColor(isEffectiveMuted ? .notchRed : .white.opacity(isDraggingBar ? 0.95 : (isHoveringBar ? 0.82 : 0.58)))
                         .frame(width: 28, alignment: .trailing)
+                        .animation(.easeOut(duration: 0.16), value: isDraggingBar || isHoveringBar)
                         .contentTransition(.numericText())
                 }
             }
@@ -177,48 +247,80 @@ struct VolumeHUDView: View {
                             )
                     }
 
-                    // Input Slider Row: Mic Icon + Input Slider Bar + Numeric Level
+                    // Input Slider Row: Mic Icon + Liquid Glass Input Scrubber + Numeric Level
                     HStack(alignment: .center, spacing: 10) {
                         Button {
+                            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
                             audioManager.toggleInputMute()
                         } label: {
                             Image(systemName: isEffectiveInputMuted ? "mic.slash.fill" : "mic.fill")
                                 .font(.system(size: 14.0, weight: .semibold))
-                                .foregroundColor(isEffectiveInputMuted ? .notchRed : .white)
+                                .foregroundColor(isEffectiveInputMuted ? .notchRed : .white.opacity(isHoveringInputMuteButton ? 1.0 : 0.90))
                                 .frame(width: 22, alignment: .leading)
+                                .scaleEffect(isHoveringInputMuteButton ? 1.08 : 1.0)
+                                .animation(.easeOut(duration: 0.14), value: isHoveringInputMuteButton)
                                 .contentTransition(.symbolEffect(.replace))
                         }
                         .buttonStyle(.plain)
+                        .onHover { hovering in
+                            isHoveringInputMuteButton = hovering
+                            LiquidGlassSliderCursor.setPointingHand(hovering)
+                        }
 
-                        InteractiveVolumeSliderBar(
-                            progress: isEffectiveInputMuted ? 0.0 : Double(audioManager.inputVolume),
+                        LiquidGlassTrackBar(
+                            progressFraction: Double(effectiveInputVolume),
                             tint: isEffectiveInputMuted ? .notchRed : .white,
-                            backgroundColor: isEffectiveInputMuted
-                                ? Color.notchRed.opacity(0.28)
-                                : Color.white.opacity(0.18),
-                            isHighlighted: isDraggingInputBar || isHoveringInputBar,
-                            onScrub: { newLevel in
-                                isDraggingInputBar = true
-                                NotchViewModel.shared?.beginControlInteraction()
-                                audioManager.setDefaultInputVolume(newLevel)
+                            isHovering: isHoveringInputBar,
+                            isDragging: isDraggingInputBar,
+                            theme: .darkNotch,
+                            metrics: .standard,
+                            troughColorOverride: isEffectiveInputMuted ? Color.notchRed.opacity(0.22) : nil,
+                            onDragChanged: { fraction in
+                                if !isDraggingInputBar {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                        isDraggingInputBar = true
+                                    }
+                                    NotchViewModel.shared?.beginControlInteraction()
+                                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                }
+                                if fraction <= 0.001 || fraction >= 0.999 {
+                                    if !hitInputEdgeHaptic {
+                                        hitInputEdgeHaptic = true
+                                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                    }
+                                } else {
+                                    hitInputEdgeHaptic = false
+                                }
+                                let clamped = Float(fraction)
+                                localInputScrubVolume = clamped
+                                audioManager.setDefaultInputVolume(clamped)
                             },
-                            onScrubEnded: {
-                                isDraggingInputBar = false
+                            onDragEnded: { fraction in
+                                let clamped = Float(fraction)
+                                audioManager.setDefaultInputVolume(clamped)
+                                localInputScrubVolume = nil
+                                hitInputEdgeHaptic = false
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                    isDraggingInputBar = false
+                                }
                                 NotchViewModel.shared?.endControlInteraction()
+                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
                             }
                         )
-                        .frame(height: 16)
+                        .frame(height: 18)
                         .onHover { hovering in
-                            withAnimation(.easeInOut(duration: 0.15)) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
                                 isHoveringInputBar = hovering
                             }
                             NotchViewModel.shared?.isHoveringSlider = hovering
+                            LiquidGlassSliderCursor.setPointingHand(hovering)
                         }
 
                         Text("\(numericInputLevel)")
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundColor(isEffectiveInputMuted ? .notchRed : .gray)
+                            .foregroundColor(isEffectiveInputMuted ? .notchRed : .white.opacity(isDraggingInputBar ? 0.95 : (isHoveringInputBar ? 0.82 : 0.58)))
                             .frame(width: 28, alignment: .trailing)
+                            .animation(.easeOut(duration: 0.16), value: isDraggingInputBar || isHoveringInputBar)
                             .contentTransition(.numericText())
                     }
                 }
@@ -254,61 +356,8 @@ struct VolumeHUDView: View {
 
     private var volumeIcon: String {
         if isEffectiveMuted { return "speaker.slash.fill" }
-        if volume < 0.33    { return "speaker.wave.1.fill" }
-        if volume < 0.66    { return "speaker.wave.2.fill" }
+        if effectiveOutputVolume < 0.33 { return "speaker.wave.1.fill" }
+        if effectiveOutputVolume < 0.66 { return "speaker.wave.2.fill" }
         return "speaker.wave.3.fill"
-    }
-}
-
-// MARK: - Interactive Volume Slider Bar
-
-/// Interactive GPU Canvas volume slider bar that supports direct clicking and horizontal dragging.
-private struct InteractiveVolumeSliderBar: View {
-    let progress: Double
-    let tint: Color
-    let backgroundColor: Color
-    let isHighlighted: Bool
-    let onScrub: (Float) -> Void
-    let onScrubEnded: () -> Void
-
-    var body: some View {
-        Canvas { context, size in
-            let barHeight: CGFloat = isHighlighted ? 7.0 : 5.0
-            let yOffset = (size.height - barHeight) / 2.0
-            let radius = barHeight / 2.0
-            let bgRect = CGRect(x: 0, y: yOffset, width: size.width, height: barHeight)
-
-            context.fill(
-                Path(roundedRect: bgRect, cornerRadius: radius),
-                with: .color(backgroundColor)
-            )
-
-            let clamped = CGFloat(min(max(progress, 0.0), 1.0))
-            let fillWidth = max(0, size.width * clamped)
-            if fillWidth > 0 {
-                let fillRect = CGRect(x: 0, y: yOffset, width: fillWidth, height: barHeight)
-                context.fill(
-                    Path(roundedRect: fillRect, cornerRadius: radius),
-                    with: .color(tint)
-                )
-            }
-        }
-        .overlay(
-            GeometryReader { geo in
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                let width = max(geo.size.width, 1)
-                                let normalized = Float(min(max(value.location.x / width, 0.0), 1.0))
-                                onScrub(normalized)
-                            }
-                            .onEnded { _ in
-                                onScrubEnded()
-                            }
-                    )
-            }
-        )
     }
 }

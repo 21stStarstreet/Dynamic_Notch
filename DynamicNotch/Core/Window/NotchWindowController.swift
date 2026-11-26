@@ -17,6 +17,7 @@
 //    • Triggered by hovering over an active Compact LiveActivity or by an Alert.
 
 import AppKit
+import ApplicationServices
 import SwiftUI
 
 final class NotchHostingView<Content: View>: NSHostingView<Content> {
@@ -113,6 +114,7 @@ struct DesktopSpace: Identifiable, Equatable {
     let id: UInt64
     let displayUUID: String
     let index: Int
+    let globalDesktopIndex: Int?
     let name: String
     let isCurrent: Bool
     let isFullscreenApp: Bool
@@ -138,9 +140,18 @@ final class SkyLightSpaceBridge {
     private typealias SLSShowSpacesType = @convention(c) (UInt32, CFArray) -> Void
     private typealias CGSSetWindowTagsType = @convention(c) (UInt32, UInt32, UnsafePointer<UInt32>, Int32) -> Int32
     private typealias CGSCopyManagedDisplaySpacesType = @convention(c) (UInt32) -> Unmanaged<CFArray>?
-    private typealias CGSCopySpacesForWindowsType = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
     private typealias SLSCopySpacesType = @convention(c) (UInt32, Int32) -> Unmanaged<CFArray>?
     private typealias SLSSpaceCopyNameType = @convention(c) (UInt32, UInt64) -> Unmanaged<CFString>?
+    private typealias SLSCopySpacesForWindowsType = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private typealias SLSManagedDisplayIsAnimatingType = @convention(c) (UInt32, CFString) -> Bool
+
+    private typealias CGSIsSymbolicHotKeyEnabledFn = @convention(c) (Int32) -> Bool
+    private typealias CGSGetSymbolicHotKeyValueFn = @convention(c) (
+        Int32,
+        UnsafeMutablePointer<UInt16>,
+        UnsafeMutablePointer<UInt16>,
+        UnsafeMutablePointer<UInt64>
+    ) -> Int32
 
     private var slsMainConnectionID: SLSMainConnectionIDType?
     private var slsSpaceCreate: SLSSpaceCreateType?
@@ -149,9 +160,17 @@ final class SkyLightSpaceBridge {
     private var slsShowSpaces: SLSShowSpacesType?
     private var cgsSetWindowTags: CGSSetWindowTagsType?
     private var cgsCopyManagedDisplaySpaces: CGSCopyManagedDisplaySpacesType?
-    private var cgsCopySpacesForWindows: CGSCopySpacesForWindowsType?
     private var slsCopySpaces: SLSCopySpacesType?
     private var slsSpaceCopyName: SLSSpaceCopyNameType?
+    private var slsCopySpacesForWindows: SLSCopySpacesForWindowsType?
+    private var slsManagedDisplayIsAnimating: SLSManagedDisplayIsAnimatingType?
+
+    private var cgsIsSymbolicHotKeyEnabled: CGSIsSymbolicHotKeyEnabledFn?
+    private var cgsGetSymbolicHotKeyValue: CGSGetSymbolicHotKeyValueFn?
+
+    private let switchQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.spaceSwitch", qos: .userInteractive)
+    private let switchLock = NSLock()
+    private var switchGeneration: UInt64 = 0
 
     private var lockSpaceID: UInt64?
 
@@ -160,40 +179,63 @@ final class SkyLightSpaceBridge {
     }
 
     private func loadSymbols() {
-        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
-            return
+        if let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) {
+            if let sym = dlsym(handle, "SLSMainConnectionID") {
+                slsMainConnectionID = unsafeBitCast(sym, to: SLSMainConnectionIDType.self)
+            }
+            if let sym = dlsym(handle, "SLSSpaceCreate") {
+                slsSpaceCreate = unsafeBitCast(sym, to: SLSSpaceCreateType.self)
+            }
+            if let sym = dlsym(handle, "SLSSpaceSetAbsoluteLevel") {
+                slsSpaceSetAbsoluteLevel = unsafeBitCast(sym, to: SLSSpaceSetAbsoluteLevelType.self)
+            }
+            if let sym = dlsym(handle, "SLSAddWindowsToSpaces") {
+                slsAddWindowsToSpaces = unsafeBitCast(sym, to: SLSAddWindowsToSpacesType.self)
+            }
+            if let sym = dlsym(handle, "SLSShowSpaces") {
+                slsShowSpaces = unsafeBitCast(sym, to: SLSShowSpacesType.self)
+            }
+            if let sym = dlsym(handle, "CGSSetWindowTags") {
+                cgsSetWindowTags = unsafeBitCast(sym, to: CGSSetWindowTagsType.self)
+            }
+            if let sym = dlsym(handle, "CGSCopyManagedDisplaySpaces") {
+                cgsCopyManagedDisplaySpaces = unsafeBitCast(sym, to: CGSCopyManagedDisplaySpacesType.self)
+            }
+            if let sym = dlsym(handle, "SLSCopySpaces") {
+                slsCopySpaces = unsafeBitCast(sym, to: SLSCopySpacesType.self)
+            }
+            if let sym = dlsym(handle, "SLSSpaceCopyName") {
+                slsSpaceCopyName = unsafeBitCast(sym, to: SLSSpaceCopyNameType.self)
+            }
+            if let sym = dlsym(handle, "SLSCopySpacesForWindows") ?? dlsym(handle, "CGSCopySpacesForWindows") {
+                slsCopySpacesForWindows = unsafeBitCast(sym, to: SLSCopySpacesForWindowsType.self)
+            }
+            if let sym = dlsym(handle, "SLSManagedDisplayIsAnimating") ?? dlsym(handle, "CGSManagedDisplayIsAnimating") {
+                slsManagedDisplayIsAnimating = unsafeBitCast(sym, to: SLSManagedDisplayIsAnimatingType.self)
+            }
         }
 
-        if let sym = dlsym(handle, "SLSMainConnectionID") {
-            slsMainConnectionID = unsafeBitCast(sym, to: SLSMainConnectionIDType.self)
+        if let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2) {
+            if let sym = dlsym(rtldDefault, "CGSIsSymbolicHotKeyEnabled") {
+                cgsIsSymbolicHotKeyEnabled = unsafeBitCast(sym, to: CGSIsSymbolicHotKeyEnabledFn.self)
+            }
+            if let sym = dlsym(rtldDefault, "CGSGetSymbolicHotKeyValue") {
+                cgsGetSymbolicHotKeyValue = unsafeBitCast(sym, to: CGSGetSymbolicHotKeyValueFn.self)
+            }
         }
-        if let sym = dlsym(handle, "SLSSpaceCreate") {
-            slsSpaceCreate = unsafeBitCast(sym, to: SLSSpaceCreateType.self)
-        }
-        if let sym = dlsym(handle, "SLSSpaceSetAbsoluteLevel") {
-            slsSpaceSetAbsoluteLevel = unsafeBitCast(sym, to: SLSSpaceSetAbsoluteLevelType.self)
-        }
-        if let sym = dlsym(handle, "SLSAddWindowsToSpaces") {
-            slsAddWindowsToSpaces = unsafeBitCast(sym, to: SLSAddWindowsToSpacesType.self)
-        }
-        if let sym = dlsym(handle, "SLSShowSpaces") {
-            slsShowSpaces = unsafeBitCast(sym, to: SLSShowSpacesType.self)
-        }
-        if let sym = dlsym(handle, "CGSSetWindowTags") {
-            cgsSetWindowTags = unsafeBitCast(sym, to: CGSSetWindowTagsType.self)
-        }
-        if let sym = dlsym(handle, "CGSCopyManagedDisplaySpaces") {
-            cgsCopyManagedDisplaySpaces = unsafeBitCast(sym, to: CGSCopyManagedDisplaySpacesType.self)
-        }
-        if let sym = dlsym(handle, "CGSCopySpacesForWindows") {
-            cgsCopySpacesForWindows = unsafeBitCast(sym, to: CGSCopySpacesForWindowsType.self)
-        }
-        if let sym = dlsym(handle, "SLSCopySpaces") {
-            slsCopySpaces = unsafeBitCast(sym, to: SLSCopySpacesType.self)
-        }
-        if let sym = dlsym(handle, "SLSSpaceCopyName") {
-            slsSpaceCopyName = unsafeBitCast(sym, to: SLSSpaceCopyNameType.self)
-        }
+    }
+
+    private func nextSwitchGeneration() -> UInt64 {
+        switchLock.lock()
+        defer { switchLock.unlock() }
+        switchGeneration &+= 1
+        return switchGeneration
+    }
+
+    private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        switchLock.lock()
+        defer { switchLock.unlock() }
+        return switchGeneration == generation
     }
 
     /// Attaches the given window to an unmanaged lock-screen space at level 400
@@ -290,8 +332,27 @@ final class SkyLightSpaceBridge {
         return (CFUUIDCreateString(nil, uuidRef.takeRetainedValue()) as String)
     }
 
+    @MainActor
+    func displayMetadataSnapshot(for targetScreen: NSScreen) -> (targetUUID: String?, displayNames: [String: String]) {
+        let targetUUID = displayUUID(for: targetScreen)
+        var names: [String: String] = [:]
+        for screen in NSScreen.screens {
+            if let uuid = displayUUID(for: screen) {
+                names[uuid] = screen.localizedName
+            }
+        }
+        return (targetUUID, names)
+    }
+
     /// Queries all connected displays and their spaces (desktops & fullscreen apps).
+    @MainActor
     func fetchAllSpaceGroups(targetScreen: NSScreen) -> [DisplaySpacesGroup] {
+        let meta = displayMetadataSnapshot(for: targetScreen)
+        return fetchAllSpaceGroups(targetUUID: meta.targetUUID, displayNames: meta.displayNames)
+    }
+
+    /// Background-safe query using pre-snapshotted AppKit display metadata.
+    func fetchAllSpaceGroups(targetUUID: String?, displayNames: [String: String]) -> [DisplaySpacesGroup] {
         guard let getMainConnectionID = slsMainConnectionID,
               let copySpaces = cgsCopyManagedDisplaySpaces else {
             return []
@@ -301,18 +362,15 @@ final class SkyLightSpaceBridge {
             return []
         }
 
-        let targetUUID = displayUUID(for: targetScreen)
         var groups: [DisplaySpacesGroup] = []
+        var globalDesktopCount = 0
 
         for (dIdx, dDict) in rawDisplays.enumerated() {
             guard let dUUID = dDict["Display Identifier"] as? String else { continue }
             let currentSpaceID = (dDict["Current Space"] as? [String: Any])?["id64"] as? UInt64 ?? 0
             let rawSpaces = dDict["Spaces"] as? [[String: Any]] ?? []
 
-            let matchingScreen = NSScreen.screens.first { screen in
-                displayUUID(for: screen) == dUUID
-            }
-            let displayName = matchingScreen?.localizedName ?? "Ekran \(dIdx + 1)"
+            let displayName = displayNames[dUUID] ?? "Ekran \(dIdx + 1)"
 
             var desktopCount = 0
             var spaceList: [DesktopSpace] = []
@@ -320,17 +378,22 @@ final class SkyLightSpaceBridge {
             for sDict in rawSpaces {
                 let sid = sDict["id64"] as? UInt64 ?? 0
                 let type = sDict["type"] as? Int ?? 0
+                guard sid > 0, (type == 0 || type == 4) else { continue }
+
                 let isCurrent = (sid == currentSpaceID)
                 let pid = sDict["pid"] as? pid_t
 
                 var name = ""
                 var isFS = false
                 var appName: String? = nil
+                var globalIndex: Int? = nil
 
                 if type == 0 {
                     desktopCount += 1
+                    globalDesktopCount += 1
+                    globalIndex = globalDesktopCount
                     name = "Masaüstü \(desktopCount)"
-                } else if type == 4 {
+                } else {
                     isFS = true
                     if let pid = pid, let app = NSRunningApplication(processIdentifier: pid) {
                         appName = app.localizedName
@@ -338,9 +401,6 @@ final class SkyLightSpaceBridge {
                     } else {
                         name = "Tam Ekran"
                     }
-                } else {
-                    desktopCount += 1
-                    name = "Masaüstü \(desktopCount)"
                 }
 
                 spaceList.append(
@@ -348,6 +408,7 @@ final class SkyLightSpaceBridge {
                         id: sid,
                         displayUUID: dUUID,
                         index: desktopCount,
+                        globalDesktopIndex: globalIndex,
                         name: name,
                         isCurrent: isCurrent,
                         isFullscreenApp: isFS,
@@ -370,57 +431,256 @@ final class SkyLightSpaceBridge {
         return groups
     }
 
-    /// Finds the PID of any regular application window located on the specified space ID.
-    func findWindowPID(onSpaceID targetSpaceID: UInt64) -> pid_t? {
+    func liveSpacesSnapshot(forDisplayUUID displayUUID: String) -> (currentSpaceID: UInt64, orderedSpaceIDs: [UInt64])? {
         guard let getMainConnectionID = slsMainConnectionID,
-              let copySpacesForWindows = cgsCopySpacesForWindows else {
+              let copySpaces = cgsCopyManagedDisplaySpaces else {
             return nil
         }
         let cid = getMainConnectionID()
-
-        guard let windowList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let rawDisplays = copySpaces(cid)?.takeRetainedValue() as? [[String: Any]] else {
             return nil
         }
 
-        var candidateWIDs: [NSNumber] = []
-        var candidatePIDs: [pid_t] = []
-        let currentPID = NSRunningApplication.current.processIdentifier
+        for dDict in rawDisplays {
+            let dUUID = dDict["Display Identifier"] as? String ?? ""
+            let matches = (dUUID == displayUUID) || (rawDisplays.count == 1 && dUUID == "Main")
+            guard matches else { continue }
+            let currentID = (dDict["Current Space"] as? [String: Any])?["id64"] as? UInt64 ?? 0
+            let rawSpaces = dDict["Spaces"] as? [[String: Any]] ?? []
+            var orderedIDs: [UInt64] = []
+            orderedIDs.reserveCapacity(rawSpaces.count)
+
+            for sDict in rawSpaces {
+                let sid = sDict["id64"] as? UInt64 ?? 0
+                let type = sDict["type"] as? Int ?? 0
+                if sid > 0 && (type == 0 || type == 4) {
+                    orderedIDs.append(sid)
+                }
+            }
+            return (currentID, orderedIDs)
+        }
+        return nil
+    }
+
+    func currentSpaceID(forDisplayUUID displayUUID: String) -> UInt64? {
+        liveSpacesSnapshot(forDisplayUUID: displayUUID)?.currentSpaceID
+    }
+
+    private func isDisplayAnimating(_ displayUUID: String) -> Bool {
+        guard let getMainConnectionID = slsMainConnectionID,
+              let isAnimating = slsManagedDisplayIsAnimating else {
+            return false
+        }
+        return isAnimating(getMainConnectionID(), displayUUID as CFString)
+    }
+
+    private func waitForDisplayAnimationToSettle(displayUUID: String, timeout: TimeInterval, generation: UInt64) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard isCurrentGeneration(generation) else { return }
+            if !isDisplayAnimating(displayUUID) {
+                return
+            }
+            usleep(20_000)
+        }
+    }
+
+    private func postKeyChord(keyCode: CGKeyCode, modifiers: CGEventFlags) -> Bool {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let modifierKeyMap: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
+            (.maskControl, 59),   // kVK_Control
+            (.maskAlternate, 58), // kVK_Option
+            (.maskShift, 56),     // kVK_Shift
+            (.maskCommand, 55)    // kVK_Command
+        ]
+        let activeMods = modifierKeyMap.filter { modifiers.contains($0.flag) }
+        let modFlags = modifiers.intersection([.maskControl, .maskAlternate, .maskShift, .maskCommand])
+
+        for mod in activeMods {
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: mod.keyCode, keyDown: true) else {
+                return false
+            }
+            down.flags = modFlags
+            down.post(tap: .cghidEventTap)
+        }
+
+        if !activeMods.isEmpty {
+            usleep(12_000)
+        }
+
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            for mod in activeMods.reversed() {
+                if let up = CGEvent(keyboardEventSource: source, virtualKey: mod.keyCode, keyDown: false) {
+                    up.flags = []
+                    up.post(tap: .cghidEventTap)
+                }
+            }
+            return false
+        }
+
+        keyDown.flags = modifiers
+        keyDown.post(tap: .cghidEventTap)
+        usleep(28_000)
+
+        keyUp.flags = modifiers
+        keyUp.post(tap: .cghidEventTap)
+
+        if !activeMods.isEmpty {
+            usleep(12_000)
+        }
+
+        for mod in activeMods.reversed() {
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: mod.keyCode, keyDown: false) {
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        return true
+    }
+
+    private func postEnabledSymbolicHotKey(_ hotKeyID: Int32) -> Bool {
+        guard let isEnabled = cgsIsSymbolicHotKeyEnabled,
+              let getValue = cgsGetSymbolicHotKeyValue,
+              isEnabled(hotKeyID) else {
+            return false
+        }
+
+        var unichar: UInt16 = 0
+        var keyCode: UInt16 = 0
+        var modifiers: UInt64 = 0
+        guard getValue(hotKeyID, &unichar, &keyCode, &modifiers) == 0,
+              keyCode != 0xFFFF else {
+            return false
+        }
+
+        return postKeyChord(
+            keyCode: CGKeyCode(keyCode),
+            modifiers: CGEventFlags(rawValue: modifiers)
+        )
+    }
+
+    private func postAppleScriptSpaceStep(moveRight: Bool) -> Bool {
+        let keyCode = moveRight ? 124 : 123
+        let source = """
+        tell application "System Events"
+            key code \(keyCode) using {control down}
+        end tell
+        """
+        guard let script = NSAppleScript(source: source) else {
+            return false
+        }
+        var errorInfo: NSDictionary?
+        script.executeAndReturnError(&errorInfo)
+        return errorInfo == nil
+    }
+
+    private func findExclusiveAppPID(onSpaceID targetSpaceID: UInt64, excludingSpaceID currentSpaceID: UInt64) -> pid_t? {
+        guard let getMainConnectionID = slsMainConnectionID,
+              let copySpacesForWindows = slsCopySpacesForWindows,
+              let windowList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+
+        let cid = getMainConnectionID()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        var orderedPIDs: [pid_t] = []
+        var spacesByPID: [pid_t: Set<UInt64>] = [:]
 
         for win in windowList {
             let layer = win[kCGWindowLayer as String] as? Int ?? -1
             let pid = win[kCGWindowOwnerPID as String] as? pid_t ?? 0
             let wid = win[kCGWindowNumber as String] as? Int ?? 0
+            guard layer == 0, pid > 0, pid != ownPID, wid > 0 else { continue }
 
-            // Layer 0 is standard app windows. Exclude DynamicNotch and background/system daemons.
-            if layer == 0 && pid != currentPID && wid > 0 {
-                candidateWIDs.append(NSNumber(value: wid))
-                candidatePIDs.append(pid)
+            if let bounds = win[kCGWindowBounds as String] as? [String: Any] {
+                let w = bounds["Width"] as? CGFloat ?? 0
+                let h = bounds["Height"] as? CGFloat ?? 0
+                guard w >= 50, h >= 50 else { continue }
+            }
+
+            guard let spaceNums = copySpacesForWindows(cid, 0x7, [NSNumber(value: wid)] as CFArray)?.takeRetainedValue() as? [NSNumber] else {
+                continue
+            }
+
+            if spacesByPID[pid] == nil {
+                orderedPIDs.append(pid)
+                spacesByPID[pid] = Set<UInt64>()
+            }
+            for sNum in spaceNums {
+                spacesByPID[pid]?.insert(sNum.uint64Value)
             }
         }
 
-        guard !candidateWIDs.isEmpty else { return nil }
-
-        guard let rawSpaces = copySpacesForWindows(cid, 7, candidateWIDs as CFArray)?.takeRetainedValue() as? [NSNumber] else {
-            return nil
+        for pid in orderedPIDs {
+            guard let pidSpaces = spacesByPID[pid],
+                  pidSpaces.contains(targetSpaceID),
+                  !pidSpaces.contains(currentSpaceID) else {
+                continue
+            }
+            if let app = NSRunningApplication(processIdentifier: pid),
+               app.activationPolicy == .regular,
+               !app.isHidden,
+               !app.isTerminated {
+                return pid
+            }
         }
 
-        for (idx, spaceNum) in rawSpaces.enumerated() {
-            if spaceNum.uint64Value == targetSpaceID && idx < candidatePIDs.count {
-                let pid = candidatePIDs[idx]
-                if let app = NSRunningApplication(processIdentifier: pid),
-                   app.activationPolicy == .regular {
-                    return pid
+        return nil
+    }
+
+    private func activateApplication(pid: pid_t) {
+        DispatchQueue.main.async {
+            guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: app)
+                app.activate()
+            } else {
+                app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+        }
+    }
+
+    private func interruptibleSleep(_ duration: TimeInterval, generation: UInt64) -> Bool {
+        let deadline = Date().addingTimeInterval(duration)
+        while Date() < deadline {
+            if !isCurrentGeneration(generation) {
+                return false
+            }
+            usleep(25_000)
+        }
+        return isCurrentGeneration(generation)
+    }
+
+    private func waitForSpaceChange(
+        displayUUID: String,
+        from previousID: UInt64,
+        targetID: UInt64,
+        timeout: TimeInterval,
+        generation: UInt64
+    ) -> UInt64? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard isCurrentGeneration(generation) else { return nil }
+            if let current = currentSpaceID(forDisplayUUID: displayUUID) {
+                if current == targetID {
+                    return current
+                }
+                if current != previousID {
+                    return current
                 }
             }
+            usleep(25_000)
         }
         return nil
     }
 
     /// Safely switches to the target space using native macOS mechanisms:
-    /// - Tier 1: For Fullscreen Apps: Activates owning NSRunningApplication.
-    /// - Tier 2: For Desktops with open windows: Finds window on target space and activates application natively.
-    /// - Tier 3: For Empty Desktops: Warps cursor to target monitor, posts combinedSessionState Control+Arrow events,
-    ///   and executes AppleScript System Events fallback.
+    /// - Tier 1: Fullscreen App activation.
+    /// - Tier 2: Direct 1-hop jump for Desktop 1...16 using enabled macOS symbolic hotkeys (118..133).
+    /// - Tier 3: Native 1-hop activation of an app whose windows reside exclusively on the target space.
+    /// - Tier 4: Closed-loop live-verified step-by-step navigation with automatic transport fallback.
     func switchToSpaceSafely(targetSpace: DesktopSpace, allSpaces: [DesktopSpace]) {
         func logDebug(_ msg: String) {
             #if DEBUG
@@ -428,99 +688,221 @@ final class SkyLightSpaceBridge {
             #endif
         }
 
-        logDebug("switchToSpaceSafely -> Target: '\(targetSpace.name)' id=\(targetSpace.id), isFS=\(targetSpace.isFullscreenApp), display=\(targetSpace.displayUUID)")
-
-        // Tier 1: Fullscreen App space
-        if targetSpace.isFullscreenApp, let pid = targetSpace.pid {
-            logDebug("Tier 1: Activating Fullscreen App pid=\(pid)")
-            if let app = NSRunningApplication(processIdentifier: pid) {
-                if #available(macOS 14.0, *) {
-                    app.activate()
-                } else {
-                    app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-                }
-            }
-            return
+        enum StepTransport: Equatable {
+            case liveSymbolicHotKey
+            case controlArrowWithFn
+            case controlArrowOnly
+            case appleScript
         }
 
-        // Tier 2: Window-Focus Native Activation (if an app has a window on this space)
-        if let windowPID = findWindowPID(onSpaceID: targetSpace.id),
-           let app = NSRunningApplication(processIdentifier: windowPID) {
-            logDebug("Tier 2: Found window on target space owned by '\(app.localizedName ?? "")' (pid \(windowPID)). Activating...")
-            if #available(macOS 14.0, *) {
-                app.activate()
-            } else {
-                app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-            }
-            return
+        let generation = nextSwitchGeneration()
+
+        struct SwitchScreenSnapshot {
+            let targetScreenFrame: CGRect?
+            let primaryScreenHeight: CGFloat
+            let mouseLocation: CGPoint
         }
 
-        // Tier 3: Empty Desktop navigation via keyboard shortcuts & AppleScript
-        guard let currentIdx = allSpaces.firstIndex(where: { $0.isCurrent }),
-              let targetIdx = allSpaces.firstIndex(where: { $0.id == targetSpace.id }) else {
-            logDebug("Tier 3 Error: Cannot find currentIdx or targetIdx in allSpaces (count=\(allSpaces.count))")
-            return
+        let captureSnapshot: () -> SwitchScreenSnapshot = {
+            let targetScreen = NSScreen.screens.first(where: { self.displayUUID(for: $0) == targetSpace.displayUUID })
+            let primaryH = NSScreen.screens.first?.frame.height ?? (targetScreen?.frame.height ?? 0)
+            return SwitchScreenSnapshot(
+                targetScreenFrame: targetScreen?.frame,
+                primaryScreenHeight: primaryH,
+                mouseLocation: NSEvent.mouseLocation
+            )
         }
+        let screenSnapshot: SwitchScreenSnapshot = Thread.isMainThread
+            ? captureSnapshot()
+            : DispatchQueue.main.sync(execute: captureSnapshot)
 
-        let diff = targetIdx - currentIdx
-        logDebug("Tier 3: currentIdx=\(currentIdx), targetIdx=\(targetIdx), diff=\(diff)")
-        guard diff != 0 else { return }
+        logDebug("switchToSpaceSafely -> Target: '\(targetSpace.name)' id=\(targetSpace.id), globalIdx=\(String(describing: targetSpace.globalDesktopIndex)), isFS=\(targetSpace.isFullscreenApp), display=\(targetSpace.displayUUID)")
 
-        // Warp mouse cursor to target screen center so macOS routes shortcut to the correct monitor
-        if let matchingScreen = NSScreen.screens.first(where: { displayUUID(for: $0) == targetSpace.displayUUID }) {
-            let center = CGPoint(x: matchingScreen.frame.midX, y: matchingScreen.frame.midY)
-            logDebug("Warping mouse to screen center: \(center)")
-            CGWarpMouseCursorPosition(center)
-        }
+        switchQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isCurrentGeneration(generation) else { return }
 
-        let isRight = diff > 0
-        let keyCode: CGKeyCode = isRight ? 124 : 123 // 124 = Right Arrow, 123 = Left Arrow
-        let count = abs(diff)
-
-        DispatchQueue.global(qos: .userInteractive).async {
-            guard let src = CGEventSource(stateID: .combinedSessionState) else {
-                logDebug("Failed to create combinedSessionState CGEventSource")
+            let liveCurrent = self.currentSpaceID(forDisplayUUID: targetSpace.displayUUID) ?? 0
+            if liveCurrent == targetSpace.id {
+                logDebug("Already on target space id=\(targetSpace.id)")
                 return
             }
 
-            for step in 0..<count {
-                if step > 0 {
-                    usleep(320000) // 320ms between multi-space jumps
+            // Tier 1: Fullscreen App space activation
+            if targetSpace.isFullscreenApp, let pid = targetSpace.pid {
+                logDebug("Tier 1: Activating Fullscreen App pid=\(pid)")
+                self.activateApplication(pid: pid)
+                if let observed = self.waitForSpaceChange(
+                    displayUUID: targetSpace.displayUUID,
+                    from: liveCurrent,
+                    targetID: targetSpace.id,
+                    timeout: 0.45,
+                    generation: generation
+                ), observed == targetSpace.id {
+                    logDebug("Tier 1 succeeded")
+                    return
                 }
-
-                logDebug("Posting Arrow \(keyCode) with maskControl (step \(step + 1)/\(count))")
-
-                let keyDown = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true)
-                let keyUp   = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
-
-                keyDown?.flags = .maskControl
-                keyUp?.flags   = .maskControl
-
-                // Post to both session and HID event taps
-                keyDown?.post(tap: .cgSessionEventTap)
-                keyDown?.post(tap: .cghidEventTap)
-
-                usleep(35000) // 35ms hold duration
-
-                keyUp?.post(tap: .cgSessionEventTap)
-                keyUp?.post(tap: .cghidEventTap)
             }
 
-            // AppleScript System Events fallback
-            DispatchQueue.main.async {
-                let scriptText = """
-                tell application "System Events"
-                    key code \(keyCode) using {control down}
-                end tell
-                """
-                if let appleScript = NSAppleScript(source: scriptText) {
-                    var error: NSDictionary?
-                    appleScript.executeAndReturnError(&error)
-                    if let err = error {
-                        logDebug("AppleScript fallback error: \(err)")
-                    } else {
-                        logDebug("AppleScript fallback succeeded")
+            guard self.isCurrentGeneration(generation) else { return }
+
+            let axTrusted = AXIsProcessTrusted()
+
+            // Tier 2: Direct 1-hop jump for Desktop 1...16 using enabled macOS symbolic hotkeys (118..133)
+            if axTrusted,
+               !targetSpace.isFullscreenApp,
+               let globalIdx = targetSpace.globalDesktopIndex,
+               (1...16).contains(globalIdx) {
+                let directHotKeyID = Int32(118 + globalIdx - 1)
+                let startID = self.currentSpaceID(forDisplayUUID: targetSpace.displayUUID) ?? liveCurrent
+                if self.postEnabledSymbolicHotKey(directHotKeyID) {
+                    logDebug("Tier 2: Posted enabled symbolic hotkey \(directHotKeyID) for global desktop #\(globalIdx)")
+                    if let observed = self.waitForSpaceChange(
+                        displayUUID: targetSpace.displayUUID,
+                        from: startID,
+                        targetID: targetSpace.id,
+                        timeout: 0.45,
+                        generation: generation
+                    ), observed == targetSpace.id {
+                        logDebug("Tier 2 direct jump succeeded")
+                        return
                     }
+                }
+            }
+
+            guard self.isCurrentGeneration(generation) else { return }
+
+            // Tier 3: Native 1-hop activation of an exclusive app window on the target space
+            if !targetSpace.isFullscreenApp {
+                let currentID = self.currentSpaceID(forDisplayUUID: targetSpace.displayUUID) ?? liveCurrent
+                if let pid = self.findExclusiveAppPID(onSpaceID: targetSpace.id, excludingSpaceID: currentID) {
+                    logDebug("Tier 3: Activating exclusive app pid=\(pid) on space id=\(targetSpace.id)")
+                    self.activateApplication(pid: pid)
+                    if let observed = self.waitForSpaceChange(
+                        displayUUID: targetSpace.displayUUID,
+                        from: currentID,
+                        targetID: targetSpace.id,
+                        timeout: 0.40,
+                        generation: generation
+                    ), observed == targetSpace.id {
+                        logDebug("Tier 3 exclusive app activation succeeded")
+                        return
+                    }
+                }
+            }
+
+            guard self.isCurrentGeneration(generation) else { return }
+
+            if !axTrusted {
+                logDebug("Accessibility permission missing; requesting access while attempting AppleScript fallback")
+                DispatchQueue.main.async {
+                    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                    _ = AXIsProcessTrustedWithOptions(options)
+                }
+            }
+
+            // Ensure cursor sits on target display when multiple monitors exist (using Quartz top-left coordinates)
+            if let frame = screenSnapshot.targetScreenFrame,
+               !frame.contains(screenSnapshot.mouseLocation) {
+                let quartzPoint = CGPoint(
+                    x: frame.midX,
+                    y: screenSnapshot.primaryScreenHeight - frame.midY
+                )
+                logDebug("Warping cursor to target display Quartz center: \(quartzPoint)")
+                CGWarpMouseCursorPosition(quartzPoint)
+                guard self.interruptibleSleep(0.025, generation: generation) else { return }
+            }
+
+            // Tier 4: Closed-loop live-verified step-by-step navigation with automatic transport fallback
+            let maxSteps = min(max(allSpaces.count + 2, 6), 18)
+            var preferredTransport: StepTransport = axTrusted ? .liveSymbolicHotKey : .appleScript
+            let baseOrder: [StepTransport] = axTrusted
+                ? [.liveSymbolicHotKey, .controlArrowWithFn, .controlArrowOnly, .appleScript]
+                : [.appleScript]
+
+            for step in 0..<maxSteps {
+                guard self.isCurrentGeneration(generation) else { return }
+
+                self.waitForDisplayAnimationToSettle(
+                    displayUUID: targetSpace.displayUUID,
+                    timeout: 0.55,
+                    generation: generation
+                )
+                guard self.isCurrentGeneration(generation) else { return }
+
+                guard let snapshot = self.liveSpacesSnapshot(forDisplayUUID: targetSpace.displayUUID) else {
+                    logDebug("Tier 4 abort: failed to read live spaces snapshot")
+                    return
+                }
+                if snapshot.currentSpaceID == targetSpace.id {
+                    logDebug("Tier 4 reached target space id=\(targetSpace.id) before step \(step + 1)")
+                    return
+                }
+
+                guard let currentIdx = snapshot.orderedSpaceIDs.firstIndex(of: snapshot.currentSpaceID),
+                      let targetIdx = snapshot.orderedSpaceIDs.firstIndex(of: targetSpace.id) else {
+                    logDebug("Tier 4 abort: current or target space missing in live list")
+                    return
+                }
+                guard currentIdx != targetIdx else { return }
+
+                let moveRight = targetIdx > currentIdx
+                let stepHotKeyID: Int32 = moveRight ? 81 : 79
+                let arrowKeyCode: CGKeyCode = moveRight ? 124 : 123
+
+                var candidates: [StepTransport] = []
+                if baseOrder.contains(preferredTransport) {
+                    candidates.append(preferredTransport)
+                }
+                for transport in baseOrder where transport != preferredTransport {
+                    candidates.append(transport)
+                }
+
+                var moved = false
+                for transport in candidates {
+                    guard self.isCurrentGeneration(generation) else { return }
+
+                    let posted: Bool
+                    switch transport {
+                    case .liveSymbolicHotKey:
+                        posted = self.postEnabledSymbolicHotKey(stepHotKeyID)
+                    case .controlArrowWithFn:
+                        posted = self.postKeyChord(keyCode: arrowKeyCode, modifiers: [.maskControl, .maskSecondaryFn])
+                    case .controlArrowOnly:
+                        posted = self.postKeyChord(keyCode: arrowKeyCode, modifiers: .maskControl)
+                    case .appleScript:
+                        posted = self.postAppleScriptSpaceStep(moveRight: moveRight)
+                    }
+
+                    guard posted else { continue }
+                    logDebug("Tier 4 step \(step + 1) via \(transport): currentIdx=\(currentIdx) -> targetIdx=\(targetIdx) (\(moveRight ? "right" : "left"))")
+
+                    if let observed = self.waitForSpaceChange(
+                        displayUUID: targetSpace.displayUUID,
+                        from: snapshot.currentSpaceID,
+                        targetID: targetSpace.id,
+                        timeout: 0.45,
+                        generation: generation
+                    ) {
+                        preferredTransport = transport
+                        moved = true
+                        if observed == targetSpace.id {
+                            logDebug("Tier 4 reached target space id=\(targetSpace.id) via \(transport)")
+                            return
+                        }
+                        self.waitForDisplayAnimationToSettle(
+                            displayUUID: targetSpace.displayUUID,
+                            timeout: 0.55,
+                            generation: generation
+                        )
+                        guard self.interruptibleSleep(0.08, generation: generation) else { return }
+                        break
+                    }
+                }
+
+                if !moved {
+                    logDebug("Tier 4 abort: all step transports failed on step \(step + 1)")
+                    return
                 }
             }
         }
@@ -583,7 +965,8 @@ final class NotchWindowController: NSObject {
     /// Fast, throttled check for Mission Control active state, syncing transitions automatically.
     func isMissionControlActive() -> Bool {
         let now = CACurrentMediaTime()
-        if now - lastMissionControlCheckTime < 0.08 {
+        let ttl: TimeInterval = isMissionControlPresenting ? 0.08 : 0.25
+        if now - lastMissionControlCheckTime < ttl {
             return cachedMissionControlState
         }
         lastMissionControlCheckTime = now
@@ -757,6 +1140,19 @@ final class NotchWindowController: NSObject {
         ) { [weak self] event in
             guard let self = self, event.keyCode == 53 else { return event } // 53 = ESC
             if let vm = self.viewModel, vm.isExpanded, !vm.isShowingOnboardingOrGreeting {
+                if vm.displayedContent == .emptySquareMenu {
+                    if ControlCenterManager.shared.isCatalogPresented {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            ControlCenterManager.shared.isCatalogPresented = false
+                        }
+                        self.setKeyFocus(false)
+                        return nil
+                    } else if ControlCenterManager.shared.isEditMode {
+                        ControlCenterManager.shared.exitEditMode()
+                        self.setKeyFocus(false)
+                        return nil
+                    }
+                }
                 vm.collapseToIdleOrCompact()
                 return nil
             }
@@ -769,6 +1165,19 @@ final class NotchWindowController: NSObject {
             guard let self = self, event.keyCode == 53 else { return } // 53 = ESC
             MainActor.assumeIsolated {
                 if let vm = self.viewModel, vm.isExpanded, !vm.isShowingOnboardingOrGreeting {
+                    if vm.displayedContent == .emptySquareMenu {
+                        if ControlCenterManager.shared.isCatalogPresented {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                                ControlCenterManager.shared.isCatalogPresented = false
+                            }
+                            self.setKeyFocus(false)
+                            return
+                        } else if ControlCenterManager.shared.isEditMode {
+                            ControlCenterManager.shared.exitEditMode()
+                            self.setKeyFocus(false)
+                            return
+                        }
+                    }
                     vm.collapseToIdleOrCompact()
                 }
             }
@@ -978,7 +1387,7 @@ final class NotchWindowController: NSObject {
 
     @discardableResult
     private func handleMouseWheelOnHorizontalScrollView(_ event: NSEvent) -> Bool {
-        guard event.type == .scrollWheel else { return false }
+        guard isWindowExpanded, event.type == .scrollWheel else { return false }
         guard let contentView = window.contentView else { return false }
 
         let loc = effectiveLocationInWindow(for: event)
@@ -1049,7 +1458,7 @@ final class NotchWindowController: NSObject {
             guard !vm.isInteractingWithControl && !vm.isHoveringSlider else { return }
             if event.deltaX < 0 && vm.canSwipeToSquareMenu {
                 vm.switchToSquareMenu(isUserGesture: true)
-            } else if event.deltaX > 0 && vm.displayedContent == .emptySquareMenu {
+            } else if event.deltaX > 0 && vm.displayedContent == .emptySquareMenu && !ControlCenterManager.shared.isBusyEditing {
                 vm.restoreFromSquareMenu()
             }
             return
@@ -1116,7 +1525,7 @@ final class NotchWindowController: NSObject {
                 if isLeftSwipe && vm.canSwipeToSquareMenu {
                     isHorizontalSwipeTriggered = true
                     vm.switchToSquareMenu(isUserGesture: true)
-                } else if isRightSwipe && vm.displayedContent == .emptySquareMenu {
+                } else if isRightSwipe && vm.displayedContent == .emptySquareMenu && !ControlCenterManager.shared.isBusyEditing {
                     isHorizontalSwipeTriggered = true
                     vm.restoreFromSquareMenu()
                 }
@@ -1224,6 +1633,14 @@ final class NotchWindowController: NSObject {
                 idleHoverDwellWorkItem?.cancel()
                 idleHoverDwellWorkItem = nil
                 return
+            }
+            if !isMouseInside {
+                let targetScreen = ScreenHelper.targetScreen
+                if NSEvent.mouseLocation.y < targetScreen.frame.maxY - 110.0 {
+                    idleHoverDwellWorkItem?.cancel()
+                    idleHoverDwellWorkItem = nil
+                    return
+                }
             }
             let overNotch = isMouseOverPhysicalNotch()
 
@@ -1498,7 +1915,8 @@ final class NotchWindowController: NSObject {
             interactiveOutsideSince = now
             return
         }
-        if now.timeIntervalSince(since) >= 0.6 {
+        let timeout = vm.displayedContent?.idleInactivityDuration ?? 1.0
+        if now.timeIntervalSince(since) >= timeout {
             interactiveOutsideSince = nil
             isMouseInside = false
             hoverRetentionSize = .zero
@@ -1570,6 +1988,28 @@ final class NotchWindowController: NSObject {
         }
         startExpandedWatchdog()
         completion?()
+    }
+
+    /// Seamlessly updates hit-test bounds while the Control Center expands/shrinks live (single-page resize/add/edit).
+    func updateExpandedSize(to size: CGSize) {
+        guard isInteractive, isWindowExpanded else { return }
+        activePillSize = size
+        if isWithinTransitionGrace {
+            hoverRetentionSize = CGSize(
+                width: max(hoverRetentionSize.width, size.width),
+                height: max(hoverRetentionSize.height, size.height)
+            )
+        } else {
+            hoverRetentionSize = .zero
+        }
+        let screen = ScreenHelper.targetScreen
+        let mouseLoc = NSEvent.mouseLocation
+        let isInside = effectiveClickHitRect(for: screen).contains(mouseLoc)
+        if isInside {
+            isMouseInside = true
+            hasEnteredInteractiveCard = true
+            window.ignoresMouseEvents = false
+        }
     }
 
     /// State 2: Show compact side wings (LiveActivity or compact alert active, mouse not hovering).
@@ -1725,12 +2165,14 @@ final class NotchWindowController: NSObject {
 
     private func startMissionControlMonitor() {
         missionControlMonitorTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = isMissionControlPresenting ? 0.10 : 0.45
+        let tolerance: TimeInterval = isMissionControlPresenting ? 0.03 : 0.12
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.pollMissionControlState()
             }
         }
-        timer.tolerance = 0.03
+        timer.tolerance = tolerance
         RunLoop.main.add(timer, forMode: .common)
         missionControlMonitorTimer = timer
     }
@@ -1758,6 +2200,7 @@ final class NotchWindowController: NSObject {
         guard presenting != isMissionControlPresenting else { return }
         isMissionControlPresenting = presenting
         cachedMissionControlState = presenting
+        startMissionControlMonitor()
 
         if presenting {
             missionControlEnterGraceDeadline = max(missionControlEnterGraceDeadline, CACurrentMediaTime() + 0.35)
@@ -1795,7 +2238,7 @@ final class NotchWindowController: NSObject {
             guard !self.isMissionControlPresenting,
                   let vm = self.viewModel,
                   vm.isExpanded else { return }
-            if !vm.isShowingOnboardingOrGreeting {
+            if !vm.isShowingOnboardingOrGreeting && vm.displayedContent != .cameraMirror && vm.currentAlert != .cameraMirror {
                 vm.collapseToIdleOrCompact()
             }
         }

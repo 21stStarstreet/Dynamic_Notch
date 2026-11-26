@@ -233,6 +233,20 @@ struct SatelliteOrbView: View {
         case .screenRecording:
             ScreenRecordingWingDot(size: 7.5)
 
+        case .shortcutRunning:
+            ZStack {
+                ShortcutCompactProgressRing(size: 18.5, lineWidth: 1.8)
+
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+
+        case .shortcutCompleted(let item):
+            Image(systemName: item.phase == .failed ? "xmark" : "checkmark")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(item.phase == .failed ? .notchRed : .notchGreen)
+
         case .batteryCharging:
             Image(systemName: "bolt.fill")
                 .font(.system(size: 11.0, weight: .bold))

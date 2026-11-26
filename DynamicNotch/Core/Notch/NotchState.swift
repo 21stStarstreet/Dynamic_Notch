@@ -212,6 +212,47 @@ struct ScreenshotItem: Equatable, Identifiable {
     }
 }
 
+struct ShortcutExecutionItem: Equatable, Identifiable {
+    enum Phase: Equatable {
+        case running
+        case completed
+        case failed
+    }
+
+    let id: UUID
+    let name: String
+    let startedAt: Date
+    var phase: Phase
+    var outputText: String? = nil
+    var usedURLSchemeFallback: Bool = false
+
+    var trimmedOutput: String? {
+        guard let outputText else { return nil }
+        let collapsed = outputText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count > 220 {
+            let endIdx = collapsed.index(collapsed.startIndex, offsetBy: 217)
+            return String(collapsed[..<endIdx]) + "..."
+        }
+        return collapsed
+    }
+
+    var detectedURL: URL? {
+        guard let raw = trimmedOutput,
+              !raw.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else {
+            return nil
+        }
+        return URL(string: raw)
+    }
+}
+
 // MARK: - Event Category
 
 enum EventCategory {
@@ -241,6 +282,7 @@ enum NotchState: Equatable {
         case calendarEvent(CalendarEventItem)
         case hotspot(HotspotItem)
         case screenRecording(Date)
+        case shortcutRunning(ShortcutExecutionItem)
         case onboarding(OnboardingStep)
         case welcomeGreeting
 
@@ -270,6 +312,7 @@ enum NotchState: Equatable {
         case quickNoteSaved(title: String)
         case quickReminder
         case quickReminderSaved(title: String)
+        case shortcutCompleted(ShortcutExecutionItem)
         case accessibilityPermissionRequired
         case spotifyAuthorized
         case emptySquareMenu
@@ -285,7 +328,7 @@ enum NotchState: Equatable {
 
         var category: EventCategory {
             switch self {
-            case .nowPlaying, .download, .timer, .externalDrive, .calendarEvent, .hotspot, .screenRecording, .onboarding, .welcomeGreeting:
+            case .nowPlaying, .download, .timer, .externalDrive, .calendarEvent, .hotspot, .screenRecording, .shortcutRunning, .onboarding, .welcomeGreeting:
                 return .liveActivity
             default:
                 return .alert
@@ -327,7 +370,7 @@ enum NotchState: Equatable {
         /// auto-collapsed when the cursor leaves them.
         var isExemptFromAutoCollapse: Bool {
             switch self {
-            case .accessibilityPermissionRequired, .onboarding, .welcomeGreeting, .scribble:
+            case .accessibilityPermissionRequired, .onboarding, .welcomeGreeting, .scribble, .cameraMirror:
                 return true
             default:
                 return false
@@ -368,6 +411,8 @@ enum NotchState: Equatable {
             case .timerSetup: return "timerSetup"
             case .clipboard: return "clipboard"
             case .screenRecording: return "screenRecording"
+            case .shortcutRunning: return "shortcutRunning"
+            case .shortcutCompleted: return "shortcutCompleted"
             case .onboarding: return "onboarding"
             case .welcomeGreeting: return "welcomeGreeting"
             case .batteryCharging, .batteryFull, .batteryLow: return "battery"
@@ -416,6 +461,8 @@ enum NotchState: Equatable {
                  .cameraMirror,
                  .scribble,
                  .screenRecording,
+                 .shortcutRunning,
+                 .shortcutCompleted,
                  .onboarding,
                  .welcomeGreeting:
                 return false
@@ -447,6 +494,7 @@ enum NotchState: Equatable {
                  (.keyboardBrightnessChange, .keyboardBrightnessChange),
                  (.timer, .timer),
                  (.screenRecording, .screenRecording),
+                 (.shortcutRunning, .shortcutRunning),
                  (.batteryLow, .batteryLow),
                   (.batteryCharging, .batteryCharging),
                   (.vpnConnected, .vpnConnected),
@@ -498,6 +546,9 @@ enum NotchState: Equatable {
                      (.quickNoteSaved, .quickNoteSaved),
                      (.quickReminder, .quickReminder),
                      (.quickReminderSaved, .quickReminderSaved),
+                     (.shortcutRunning, .shortcutCompleted),
+                     (.shortcutCompleted, .shortcutCompleted),
+                     (.shortcutCompleted, .shortcutRunning),
                      (.emptySquareMenu, .emptySquareMenu),
                      (.cameraMirror, .cameraMirror),
                      (.scribble, .scribble):
@@ -523,9 +574,11 @@ enum NotchState: Equatable {
             case .noInternet:                             return 95
             case .batteryLow:                             return 90
             case .hotspotLowBattery:                      return 89
+            case .shortcutRunning:                        return 88
             case .screenshot:                             return 88
             case .shelf:                                  return 87
             case .externalDriveEjected:                   return 86
+            case .shortcutCompleted:                      return 86
             case .accessibilityPermissionRequired:        return 86
             case .spotifyAuthorized:                      return 94
             case .timer:                                  return 85
@@ -622,6 +675,11 @@ enum NotchState: Equatable {
             case .quickNoteSaved:                         return 2.6
             case .quickReminder:                          return nil
             case .quickReminderSaved:                     return 2.6
+            case .shortcutCompleted(let item):
+                if item.trimmedOutput != nil {
+                    return 6.0
+                }
+                return item.phase == .failed ? 3.2 : 2.6
             case .timerSetup:                             return nil
             case .clipboard:                              return nil
             case .batteryCharging, .batteryFull:          return 4.0
@@ -637,7 +695,7 @@ enum NotchState: Equatable {
             case .keyboardBrightnessChange:               return 2.2
             case .volumeChange:                           return 2.0
             case .emptySquareMenu, .cameraMirror:         return nil
-            case .nowPlaying, .download, .timer, .externalDrive, .calendarEvent, .hotspot, .screenRecording, .onboarding, .welcomeGreeting: return nil
+            case .nowPlaying, .download, .timer, .externalDrive, .calendarEvent, .hotspot, .screenRecording, .shortcutRunning, .onboarding, .welcomeGreeting: return nil
             }
         }
     }

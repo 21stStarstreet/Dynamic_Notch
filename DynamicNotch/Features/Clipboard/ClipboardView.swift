@@ -401,28 +401,8 @@ struct ClipboardView: View {
 
     private func frostedHeroSurface(for item: ClipboardObserver.ClipboardItem, isImage: Bool) -> some View {
         ZStack {
-            if isImage, let preview = item.preview {
-                GeometryReader { geo in
-                    Image(nsImage: preview)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .blur(radius: 28)
-                        .scaleEffect(1.18)
-                        .opacity(0.22)
-                }
-                .clipped()
-                .drawingGroup()
-            } else {
-                LinearGradient(
-                    colors: [
-                        Color(white: 0.24).opacity(0.32),
-                        Color(white: 0.10).opacity(0.16)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
+            ClipboardHeroBackdropLayer(preview: isImage ? item.preview : nil)
+                .equatable()
 
             Rectangle()
                 .fill(.ultraThinMaterial)
@@ -1487,23 +1467,71 @@ private struct ClipboardSelectorTile: View {
     }
 }
 
+// MARK: - Isolated Equatable Hero Backdrop (Avoids re-blurring on hover)
+
+private struct ClipboardHeroBackdropLayer: View, Equatable {
+    let preview: NSImage?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.preview === rhs.preview
+    }
+
+    var body: some View {
+        if let preview {
+            GeometryReader { geo in
+                Image(nsImage: preview)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .blur(radius: 28)
+                    .scaleEffect(1.18)
+                    .opacity(0.22)
+            }
+            .clipped()
+            .drawingGroup()
+        } else {
+            LinearGradient(
+                colors: [
+                    Color(white: 0.24).opacity(0.32),
+                    Color(white: 0.10).opacity(0.16)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+}
+
 // MARK: - Stacked Multi-File Icon Composition
+
+private enum ClipboardFileIconCache {
+    static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 48
+        return cache
+    }()
+}
 
 private struct ClipboardMultiFileIconView: View {
 
     let urls: [URL]
     let primaryIcon: NSImage?
 
-    private var secondaryIcon: NSImage? {
-        guard urls.count > 1 else { return nil }
-        let icon = NSWorkspace.shared.icon(forFile: urls[1].path)
-        icon.size = NSSize(width: 96, height: 96)
-        return icon
+    @State private var loadedSecondaryIcon: NSImage?
+
+    private var secondaryURL: URL? {
+        urls.count > 1 ? urls[1] : nil
+    }
+
+    private var resolvedSecondaryIcon: NSImage? {
+        if let loadedSecondaryIcon { return loadedSecondaryIcon }
+        guard let path = secondaryURL?.path else { return nil }
+        return ClipboardFileIconCache.cache.object(forKey: path as NSString)
     }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            if let sec = secondaryIcon {
+            if let sec = resolvedSecondaryIcon {
                 Image(nsImage: sec)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
@@ -1551,6 +1579,27 @@ private struct ClipboardMultiFileIconView: View {
                 .offset(x: 4, y: 2)
         }
         .frame(width: 54, height: 50, alignment: .leading)
+        .task(id: secondaryURL) {
+            guard let url = secondaryURL else {
+                loadedSecondaryIcon = nil
+                return
+            }
+            let key = url.path as NSString
+            if let cached = ClipboardFileIconCache.cache.object(forKey: key) {
+                loadedSecondaryIcon = cached
+                return
+            }
+            let loaded = await Task.detached(priority: .userInitiated) { () -> NSImage in
+                let raw = NSWorkspace.shared.icon(forFile: url.path)
+                let copy = (raw.copy() as? NSImage) ?? raw
+                copy.size = NSSize(width: 96, height: 96)
+                ClipboardFileIconCache.cache.setObject(copy, forKey: key)
+                return copy
+            }.value
+            if !Task.isCancelled && secondaryURL?.path == url.path {
+                loadedSecondaryIcon = loaded
+            }
+        }
     }
 }
 

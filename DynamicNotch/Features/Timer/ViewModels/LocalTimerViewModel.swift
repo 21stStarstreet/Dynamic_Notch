@@ -25,7 +25,11 @@ final class LocalTimerViewModel: ObservableObject {
     var onTimerFinished: (() -> Void)?
     var onTick: ((TimeInterval) -> Void)?
 
-    private var timer: AnyCancellable?
+    private var expirationWorkItem: DispatchWorkItem?
+
+    deinit {
+        expirationWorkItem?.cancel()
+    }
 
     func start(duration: TimeInterval) {
         guard duration > 0 else { return }
@@ -52,8 +56,8 @@ final class LocalTimerViewModel: ObservableObject {
     func pause() {
         guard state == .running else { return }
         state = .paused
-        timer?.cancel()
-        timer = nil
+        expirationWorkItem?.cancel()
+        expirationWorkItem = nil
 
         if let endDate = endDate {
             pausedRemaining = max(0, endDate.timeIntervalSince(Date()))
@@ -71,18 +75,40 @@ final class LocalTimerViewModel: ObservableObject {
         }
         pausedRemaining = nil
 
-        timer?.cancel()
-        timer = Timer.publish(every: 0.1, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] now in
-                guard let self = self else { return }
-                let rem = self.remainingTime(at: now)
-                self.remainingTime = rem
-                self.onTick?(rem)
-                if rem <= 0.05 {
-                    self.timerFinished()
-                }
+        let rem = remainingTime(at: Date())
+        remainingTime = rem
+        onTick?(rem)
+        scheduleExpirationCheck()
+    }
+
+    func rescheduleExpirationIfRunning() {
+        guard state == .running else { return }
+        scheduleExpirationCheck()
+    }
+
+    private func scheduleExpirationCheck() {
+        expirationWorkItem?.cancel()
+        expirationWorkItem = nil
+        guard state == .running else { return }
+
+        let rem = remainingTime(at: Date())
+        if rem <= 0.05 {
+            timerFinished()
+            return
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.state == .running else { return }
+            let nowRem = self.remainingTime(at: Date())
+            self.remainingTime = nowRem
+            if nowRem <= 0.05 {
+                self.timerFinished()
+            } else {
+                self.scheduleExpirationCheck()
             }
+        }
+        expirationWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, rem), execute: work)
     }
 
     private func timerFinished() {
@@ -92,8 +118,8 @@ final class LocalTimerViewModel: ObservableObject {
 
     func stop() {
         state = .stopped
-        timer?.cancel()
-        timer = nil
+        expirationWorkItem?.cancel()
+        expirationWorkItem = nil
         remainingTime = 0
         endDate = nil
         pausedRemaining = nil

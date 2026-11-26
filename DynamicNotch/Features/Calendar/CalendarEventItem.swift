@@ -45,7 +45,15 @@ enum ConferencePlatform: String, Equatable {
 // MARK: - CalendarEventItem
 
 struct CalendarEventItem: Identifiable, Equatable {
+    enum ItemKind: Equatable {
+        case event
+        case reminder
+        case emptySchedule
+        case accessRequired
+    }
+
     var id: String
+    var itemKind: ItemKind
     var title: String
     var startDate: Date
     var endDate: Date
@@ -60,6 +68,7 @@ struct CalendarEventItem: Identifiable, Equatable {
 
     init(
         id: String,
+        itemKind: ItemKind = .event,
         title: String,
         startDate: Date,
         endDate: Date,
@@ -73,7 +82,13 @@ struct CalendarEventItem: Identifiable, Equatable {
         conferenceURL: URL? = nil
     ) {
         self.id = id
-        self.title = title.isEmpty ? "İsimsiz Etkinlik" : title
+        self.itemKind = itemKind
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTitle.isEmpty {
+            self.title = itemKind == .reminder ? "İsimsiz Anımsatıcı" : "İsimsiz Etkinlik"
+        } else {
+            self.title = title
+        }
         self.startDate = startDate
         self.endDate = endDate
         self.isAllDay = isAllDay
@@ -86,16 +101,57 @@ struct CalendarEventItem: Identifiable, Equatable {
         if let conferenceURL, let conferencePlatform {
             self.conferenceURL = conferenceURL
             self.conferencePlatform = conferencePlatform
-        } else {
+        } else if itemKind == .event {
             // Auto-detect conference link and platform from url, location, and notes
             let detected = Self.detectConference(url: originalURL, location: location, notes: notes)
             self.conferencePlatform = detected?.platform
             self.conferenceURL = detected?.url
+        } else {
+            self.conferencePlatform = nil
+            self.conferenceURL = nil
         }
     }
 
     var hasConference: Bool {
         conferenceURL != nil
+    }
+
+    var isPlaceholder: Bool {
+        itemKind == .emptySchedule || itemKind == .accessRequired
+    }
+
+    var isReminder: Bool {
+        itemKind == .reminder
+    }
+
+    static func emptySchedule() -> CalendarEventItem {
+        let now = Date()
+        return CalendarEventItem(
+            id: "empty-schedule-placeholder",
+            itemKind: .emptySchedule,
+            title: "Bugün etkinlik veya anımsatıcı yok",
+            startDate: now,
+            endDate: now,
+            isAllDay: false,
+            notes: "Mevcutta planlı bir etkinlik ya da anımsatıcınız bulunmuyor.",
+            calendarTitle: "Takvim",
+            calendarColor: Color.white.opacity(0.45)
+        )
+    }
+
+    static func accessRequired() -> CalendarEventItem {
+        let now = Date()
+        return CalendarEventItem(
+            id: "calendar-access-required-placeholder",
+            itemKind: .accessRequired,
+            title: "Takvim Erişim İzni Gerekli",
+            startDate: now,
+            endDate: now,
+            isAllDay: false,
+            notes: "Etkinliklerinizi görmek için Sistem Ayarları'ndan izin verin.",
+            calendarTitle: "Takvim",
+            calendarColor: .orange
+        )
     }
 
     // MARK: - Timing & State Helpers
@@ -130,6 +186,14 @@ struct CalendarEventItem: Identifiable, Equatable {
         return max(0.0, min(1.0, elapsed / total))
     }
 
+    var isReminderOverdue: Bool {
+        guard isReminder else { return false }
+        if isAllDay {
+            return startDate < Calendar.current.startOfDay(for: Date())
+        }
+        return startDate < Date()
+    }
+
     // MARK: - Formatted Strings
 
     var formattedTimeRange: String {
@@ -140,12 +204,31 @@ struct CalendarEventItem: Identifiable, Equatable {
         formatter.locale = Locale.current
         formatter.dateFormat = "HH:mm"
         let start = formatter.string(from: startDate)
+        if isReminder {
+            return start
+        }
         let end = formatter.string(from: endDate)
         return "\(start) – \(end)"
     }
 
     var statusBadgeText: String {
         let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
+        switch itemKind {
+        case .emptySchedule:
+            return isTurkish ? "BUGÜN BOŞ" : "EMPTY"
+        case .accessRequired:
+            return isTurkish ? "İZİN GEREKLİ" : "NO ACCESS"
+        case .reminder:
+            if isReminderOverdue {
+                return isTurkish ? "GECİKMİŞ" : "OVERDUE"
+            }
+            if isAllDay {
+                return isTurkish ? "BUGÜN" : "TODAY"
+            }
+            return isTurkish ? "ANIMSATICI" : "REMINDER"
+        case .event:
+            break
+        }
         if isHappeningNow {
             let remMinutes = Int(ceil(remainingDuration / 60))
             if remMinutes <= 0 {

@@ -24,6 +24,7 @@ final class AudioDeviceManager: ObservableObject {
     private var inputVolumeListenerBlock: AudioObjectPropertyListenerBlock?
     private var inputMuteListenerBlock: AudioObjectPropertyListenerBlock?
     private var trackedInputDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    private var preMuteInputVolume: Float = 0.5
 
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
@@ -97,8 +98,13 @@ final class AudioDeviceManager: ObservableObject {
             return d1.name.localizedCaseInsensitiveCompare(d2.name) == .orderedAscending
         }
 
-        self.outputDevices = list
-        self.currentDefaultDevice = list.first(where: { $0.isCurrentDefault })
+        if self.outputDevices != list {
+            self.outputDevices = list
+        }
+        let newDefaultOut = list.first(where: { $0.isCurrentDefault })
+        if self.currentDefaultDevice != newDefaultOut {
+            self.currentDefaultDevice = newDefaultOut
+        }
 
         // Input Devices (Microphones)
         let defaultInputID = getDefaultInputDeviceID()
@@ -128,8 +134,13 @@ final class AudioDeviceManager: ObservableObject {
             return d1.name.localizedCaseInsensitiveCompare(d2.name) == .orderedAscending
         }
 
-        self.inputDevices = inList
-        self.currentDefaultInputDevice = inList.first(where: { $0.isCurrentDefault })
+        if self.inputDevices != inList {
+            self.inputDevices = inList
+        }
+        let newDefaultIn = inList.first(where: { $0.isCurrentDefault })
+        if self.currentDefaultInputDevice != newDefaultIn {
+            self.currentDefaultInputDevice = newDefaultIn
+        }
 
         if let defaultInput = self.currentDefaultInputDevice {
             setupInputListeners(deviceID: defaultInput.id)
@@ -228,7 +239,10 @@ final class AudioDeviceManager: ObservableObject {
         }
 
         if status == noErr {
-            self.inputVolume = min(max(vol, 0.0), 1.0)
+            let clampedVol = min(max(vol, 0.0), 1.0)
+            if abs(self.inputVolume - clampedVol) > 0.001 {
+                self.inputVolume = clampedVol
+            }
         }
 
         var muteVal: UInt32 = 0
@@ -244,7 +258,15 @@ final class AudioDeviceManager: ObservableObject {
             muteStatus = AudioObjectGetPropertyData(deviceID, &muteAddr, 0, nil, &muteSize, &muteVal)
         }
         if muteStatus == noErr {
-            self.isInputMuted = (muteVal != 0)
+            let newMuted = (muteVal != 0)
+            if self.isInputMuted != newMuted {
+                self.isInputMuted = newMuted
+            }
+        } else {
+            let inferredMuted = (self.inputVolume <= 0.001)
+            if self.isInputMuted != inferredMuted {
+                self.isInputMuted = inferredMuted
+            }
         }
     }
 
@@ -295,16 +317,30 @@ final class AudioDeviceManager: ObservableObject {
             mScope:    kAudioDevicePropertyScopeInput,
             mElement:  kAudioObjectPropertyElementMain
         )
-        let status = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &muteVal)
+        var status = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &muteVal)
         if status != noErr {
             addr.mElement = 1
-            _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &muteVal)
+            status = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &muteVal)
         }
+
         self.isInputMuted = targetMuted
+
+        if status != noErr {
+            if targetMuted {
+                if inputVolume > 0.005 {
+                    preMuteInputVolume = max(inputVolume, 0.25)
+                }
+                setDefaultInputVolume(0.0)
+            } else {
+                setDefaultInputVolume(max(preMuteInputVolume, 0.25))
+            }
+        }
+
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
     }
 
     private func setupInputListeners(deviceID: AudioObjectID) {
+        guard trackedInputDeviceID != deviceID else { return }
         removeInputListeners()
         guard deviceID != AudioObjectID(kAudioObjectUnknown) else { return }
         trackedInputDeviceID = deviceID

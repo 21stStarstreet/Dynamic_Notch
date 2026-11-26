@@ -46,7 +46,10 @@ final class KeyboardBrightnessObserver: ObservableObject {
     private var pollTimer: DispatchSourceTimer?
     private var systemKeyMonitorGlobal: Any?
     private var systemKeyMonitorLocal: Any?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var lastReportedBrightness: Float = -1.0
+    private var lastSyncedWorkerBrightness: Float = -1.0
+    private var consecutiveNilReads: Int = 0
     private var lastManualChangeTime: Date = .distantPast
 
     /// Threshold for detecting deliberate user changes from Control Center (0.045 ≈ 4.5%).
@@ -58,19 +61,28 @@ final class KeyboardBrightnessObserver: ObservableObject {
 
     init() {
         loadCoreBrightness()
-        seedInitialBrightness()
-        startPolling()
+        if getBrightnessFunc != nil, clientInstance != nil {
+            seedInitialBrightness()
+            startPolling()
+        }
+        setupDisplaySleepObservers()
         setupSystemIlluminationKeyMonitor()
     }
 
     deinit {
         pollTimer?.cancel()
+        pollTimer = nil
         if let monitor = systemKeyMonitorGlobal {
             NSEvent.removeMonitor(monitor)
         }
         if let monitor = systemKeyMonitorLocal {
             NSEvent.removeMonitor(monitor)
         }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     // MARK: - Framework Binding
@@ -142,7 +154,14 @@ final class KeyboardBrightnessObserver: ObservableObject {
         let success = setFunc(client, sel, clamped, kbID)
         if success {
             lastReportedBrightness = clamped
-            brightness = clamped
+            workerQueue.async { [weak self] in
+                self?.lastReportedBrightness = clamped
+                self?.lastSyncedWorkerBrightness = clamped
+                self?.lastManualChangeTime = Date()
+            }
+            if abs(brightness - clamped) >= 0.002 {
+                brightness = clamped
+            }
             brightnessChangeEvent = clamped
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
         }
@@ -166,37 +185,84 @@ final class KeyboardBrightnessObserver: ObservableObject {
 
     // MARK: - Seed & Polling
 
+    private func setupDisplaySleepObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.stopPolling()
+        }
+        let wakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.getBrightnessFunc != nil, self.clientInstance != nil else { return }
+            self.seedInitialBrightness()
+            self.startPolling()
+        }
+        workspaceObservers.append(contentsOf: [sleepObs, wakeObs])
+    }
+
     private func seedInitialBrightness() {
         workerQueue.async { [weak self] in
             guard let self else { return }
             if let current = self.readCurrentBrightness() {
+                self.lastReportedBrightness = current
+                self.lastSyncedWorkerBrightness = current
                 DispatchQueue.main.async {
-                    self.brightness = current
-                    self.lastReportedBrightness = current
+                    if abs(self.brightness - current) >= 0.002 {
+                        self.brightness = current
+                    }
                 }
             }
         }
     }
 
     private func startPolling() {
-        pollTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: workerQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
-        timer.setEventHandler { [weak self] in
-            self?.pollBrightnessOnWorker()
+        guard getBrightnessFunc != nil, clientInstance != nil else { return }
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.pollTimer?.cancel()
+            self.consecutiveNilReads = 0
+            let timer = DispatchSource.makeTimerSource(queue: self.workerQueue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(25))
+            timer.setEventHandler { [weak self] in
+                self?.pollBrightnessOnWorker()
+            }
+            timer.resume()
+            self.pollTimer = timer
         }
-        timer.resume()
-        pollTimer = timer
+    }
+
+    private func stopPolling() {
+        workerQueue.async { [weak self] in
+            self?.pollTimer?.cancel()
+            self?.pollTimer = nil
+        }
     }
 
     private func pollBrightnessOnWorker() {
-        guard let current = readCurrentBrightness() else { return }
+        guard let current = readCurrentBrightness() else {
+            consecutiveNilReads += 1
+            if consecutiveNilReads >= 20 {
+                pollTimer?.cancel()
+                pollTimer = nil
+            }
+            return
+        }
+        consecutiveNilReads = 0
 
         // Initial baseline seed
         if lastReportedBrightness < 0 {
             lastReportedBrightness = current
+            lastSyncedWorkerBrightness = current
             DispatchQueue.main.async {
-                self.brightness = current
+                if abs(self.brightness - current) >= 0.002 {
+                    self.brightness = current
+                }
             }
             return
         }
@@ -213,15 +279,23 @@ final class KeyboardBrightnessObserver: ObservableObject {
         // with small sample-to-sample deltas (< 0.045 per sample).
         // If delta is below 0.045, it is an automatic sensor adjustment -> keep silent, do not pop up HUD!
         guard delta >= manualAdjustmentThreshold else {
-            DispatchQueue.main.async {
-                self.brightness = current
+            if abs(current - lastSyncedWorkerBrightness) >= 0.002 {
+                lastSyncedWorkerBrightness = current
+                DispatchQueue.main.async {
+                    if abs(self.brightness - current) >= 0.002 {
+                        self.brightness = current
+                    }
+                }
             }
             return
         }
 
         // Significant jump (>= 4.5% in 100ms) indicates deliberate user interaction (e.g. Control Center slider)
+        lastSyncedWorkerBrightness = current
         DispatchQueue.main.async {
-            self.brightness = current
+            if abs(self.brightness - current) >= 0.002 {
+                self.brightness = current
+            }
             self.brightnessChangeEvent = current
         }
     }

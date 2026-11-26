@@ -19,37 +19,91 @@ struct MarqueeText: View {
     var nsFont: NSFont = .systemFont(ofSize: 13, weight: .semibold)
     var containerWidth: CGFloat = 150.0
     var speed: Double = 28.0   // points per second
+    var isPaused: Bool = false
 
     @State private var offset: CGFloat = 0
+    @State private var isScrolling: Bool = false
+    @State private var animationEpoch: Int = 0
+    @State private var animationToken: Int = 0
+    @State private var pendingWorkItem: DispatchWorkItem? = nil
+
+    private var lineHeight: CGFloat {
+        max(16.0, ceil(nsFont.ascender - nsFont.descender + nsFont.leading) + 2.0)
+    }
 
     var body: some View {
+        let safeWidth = max(1.0, containerWidth)
+        let edgeFraction = isScrolling ? min(0.12, 6.0 / safeWidth) : 0.0
+
         Text(text)
             .font(font)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
+            .id(animationEpoch)
             .offset(x: offset)
-            .frame(width: containerWidth, height: 17, alignment: .leading)
+            .frame(width: safeWidth, height: lineHeight, alignment: .leading)
             .clipped()
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: isScrolling ? .clear : .black, location: 0.0),
+                        .init(color: .black, location: edgeFraction),
+                        .init(color: .black, location: 1.0 - edgeFraction),
+                        .init(color: isScrolling ? .clear : .black, location: 1.0)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
             .onAppear {
                 recalculateAndAnimate()
             }
             .onChange(of: text) { _, _ in
                 recalculateAndAnimate()
             }
+            .onChange(of: containerWidth) { _, _ in
+                recalculateAndAnimate()
+            }
+            .onChange(of: isPaused) { _, _ in
+                recalculateAndAnimate()
+            }
+            .onDisappear {
+                cancelPendingAndReset()
+            }
     }
 
-    private func recalculateAndAnimate() {
-        withAnimation(.linear(duration: 0)) {
+    private func cancelPendingAndReset() {
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        animationToken &+= 1
+
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             offset = 0
         }
 
+        if isScrolling {
+            isScrolling = false
+            animationEpoch &+= 1
+        }
+    }
+
+    private func recalculateAndAnimate() {
+        cancelPendingAndReset()
+
+        guard !isPaused, containerWidth > 0 else { return }
+
         let textWidth = NotchSizeCalculator.measureText(text, font: nsFont)
-        guard textWidth > containerWidth, containerWidth > 0 else { return }
+        guard textWidth > containerWidth + 1.0 else { return }
 
-        let travelDistance = textWidth - containerWidth + 14
+        let travelDistance = textWidth - containerWidth + 14.0
         let duration = max(Double(travelDistance) / speed, 2.5)
+        let token = animationToken
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        let workItem = DispatchWorkItem {
+            guard token == animationToken, !isPaused else { return }
+            isScrolling = true
             withAnimation(
                 .linear(duration: duration)
                 .repeatForever(autoreverses: true)
@@ -57,5 +111,7 @@ struct MarqueeText: View {
                 offset = -travelDistance
             }
         }
+        pendingWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: workItem)
     }
 }

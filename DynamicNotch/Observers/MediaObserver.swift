@@ -63,13 +63,70 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
 
     // MARK: - Private Properties
 
+    private let cacheLock = NSLock()
     private var artworkCache: [String: NSImage] = [:]
+    private var lastMRArtworkData: Data? = nil
+    private var lastMRArtworkImage: NSImage? = nil
     private var youtubeDurationCache: [String: TimeInterval] = [:]
     private var lastActiveApp: String = "QuickTime Player"
     private var lastKnownYouTubeURL: URL?
     private var lastKnownYouTubeTitle: String?
     private var pauseTimeoutWorkItem: DispatchWorkItem?
     private var mediaRemoteSyncTimer: AnyCancellable?
+    private var syncTickCount: Int = 0
+
+    private static let leadingBadgeRegex = try? NSRegularExpression(pattern: #"^\(\d+\)\s*"#)
+    private static let clutterTagRegexes: [NSRegularExpression] = [
+        #"\s*[\(\[]Official\s+Music\s+Video[\)\]]"#,
+        #"\s*[\(\[]Official\s+Video[\)\]]"#,
+        #"\s*[\(\[]Official\s+Audio[\)\]]"#,
+        #"\s*[\(\[]Official\s+HD\s+Video[\)\]]"#,
+        #"\s*[\(\[]Official\s+4K\s+Video[\)\]]"#,
+        #"\s*[\(\[]Music\s+Video[\)\]]"#,
+        #"\s*[\(\[]Lyric\s+Video[\)\]]"#,
+        #"\s*[\(\[]FULL-HD[\)\]]"#,
+        #"\s*[\(\[]4K[\)\]]"#,
+        #"\s*[\(\[]HD[\)\]]"#,
+        #"\s*[\(\[]Video[\)\]]"#,
+        #"\s*[\(\[]Audio[\)\]]"#,
+        #"\s*[\(\[]Lyrics[\)\]]"#,
+        #"\s*[\(\[]Clip\s+Officiel[\)\]]"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    private static let youtubeVideoIDRegex = try? NSRegularExpression(pattern: #"(?:v=|youtu\.be\/|embed\/|vi\/)([a-zA-Z0-9_-]{11})"#)
+    private static let approxDurationRegex = try? NSRegularExpression(pattern: #""approxDurationMs":"([0-9]+)""#)
+    private static let lengthSecondsRegex = try? NSRegularExpression(pattern: #""lengthSeconds":"([0-9]+)""#)
+
+    private func cachedArtwork(for key: String) -> NSImage? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return artworkCache[key]
+    }
+
+    private func storeArtwork(_ image: NSImage, for key: String) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if artworkCache.count > 24 {
+            artworkCache.removeAll(keepingCapacity: true)
+        }
+        artworkCache[key] = image
+    }
+
+    private func resolveMediaRemoteArtwork(from data: Data?) -> NSImage? {
+        guard let data else { return nil }
+        cacheLock.lock()
+        if lastMRArtworkData == data, let existing = lastMRArtworkImage {
+            cacheLock.unlock()
+            return existing
+        }
+        cacheLock.unlock()
+
+        guard let decoded = NSImage(data: data) else { return nil }
+        cacheLock.lock()
+        lastMRArtworkData = data
+        lastMRArtworkImage = decoded
+        cacheLock.unlock()
+        return decoded
+    }
 
     /// Keep paused music active in the notch for 5 minutes (300 seconds) before hiding.
     private let pausedRetentionDuration: TimeInterval = 5 * 60
@@ -222,18 +279,29 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             )
         }
 
-        // Continuous 1.0s heartbeat poller to immediately catch active playback from any app or browser.
-        mediaRemoteSyncTimer = Timer.publish(every: 1.0, on: .main, in: .common)
+        // Adaptive heartbeat poller with tolerance to keep active playback crisp and idle wakeups low.
+        mediaRemoteSyncTimer = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self else { return }
-                self.queryMediaRemote(isInitial: false)
-                self.syncActivePlayerPositionIfNeeded()
+                self.syncTickCount &+= 1
+                let hasTrack = (self.currentTrack != nil)
 
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    guard let self, self.isYouTubeDetectionEnabled else { return }
-                    if self.currentTrack == nil {
-                        _ = self.pollBrowserYouTubeState()
+                if hasTrack || self.syncTickCount % 2 == 0 {
+                    self.queryMediaRemote(isInitial: false)
+                }
+
+                let positionStride = hasTrack ? 2 : 4
+                if self.syncTickCount % positionStride == 0 {
+                    self.syncActivePlayerPositionIfNeeded()
+                }
+
+                if !hasTrack && self.isYouTubeDetectionEnabled && self.syncTickCount % 4 == 0 {
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        guard let self, self.isYouTubeDetectionEnabled else { return }
+                        if self.currentTrack == nil {
+                            _ = self.pollBrowserYouTubeState()
+                        }
                     }
                 }
             }
@@ -331,7 +399,9 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             return
         }
 
+        #if DEBUG
         NSLog("[DynamicNotch Media] App: %@ (PID %d), Title: %@, Rate: %.1f, isPlaying: %@", appName, pid, rawTitle, rate, isPlaying ? "YES" : "NO")
+        #endif
 
         // 1. If playback is paused/stopped and nothing is currently tracked,
         // do not resurrect a ghost/stale track from an idle browser or stopped player.
@@ -346,10 +416,8 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             return
         }
 
-        var artwork: NSImage? = nil
-        if let data = dict["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data {
-            artwork = NSImage(data: data)
-        }
+        let artworkData = dict["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data
+        let artwork = resolveMediaRemoteArtwork(from: artworkData)
 
         // Handle Asset URL (e.g. QuickTime Player local files, video, downloads)
         let rawURL = (dict["kMRMediaRemoteNowPlayingInfoAssetURL"] as? URL)
@@ -382,8 +450,8 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         let cacheKey = "\(parsed.appName)-\(parsed.title)-\(parsed.artist)"
         var finalArtwork = parsed.artwork
         if let art = finalArtwork {
-            artworkCache[cacheKey] = art
-        } else if let cached = artworkCache[cacheKey] {
+            storeArtwork(art, for: cacheKey)
+        } else if let cached = cachedArtwork(for: cacheKey) {
             finalArtwork = cached
         }
 
@@ -445,11 +513,30 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
                 if let tid = resolvedTrackID, SpotifyAPIService.shared.isConnected {
                     track.isFavorited = isFav || SpotifyAPIService.shared.isLiked(spotifyURI: tid)
                 }
+                guard Self.shouldPublishTrackUpdate(track, against: self.currentTrack) else {
+                    return
+                }
                 self.currentTrack = track
                 NowPlayingViewModel.shared.sync(with: track)
                 self.handlePlaybackStateChange(isPlaying: isPlaying)
             }
         }
+    }
+
+    private static func shouldPublishTrackUpdate(_ newTrack: NowPlayingInfo, against existing: NowPlayingInfo?) -> Bool {
+        guard let existing else { return true }
+        if existing.title != newTrack.title { return true }
+        if existing.artist != newTrack.artist { return true }
+        if existing.album != newTrack.album { return true }
+        if existing.appName != newTrack.appName { return true }
+        if existing.isPlaying != newTrack.isPlaying { return true }
+        if existing.isFavorited != newTrack.isFavorited { return true }
+        if existing.trackID != newTrack.trackID { return true }
+        if existing.accentColor != newTrack.accentColor { return true }
+        if existing.artwork !== newTrack.artwork { return true }
+        if abs(existing.duration - newTrack.duration) > 0.5 { return true }
+        if abs(existing.currentLiveElapsed - newTrack.elapsedTime) > 1.6 { return true }
+        return false
     }
 
     private func pollSpotifyCurrentTrackID() -> String? {
@@ -506,7 +593,14 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             var cleanTitle = rawTitle
 
             // 0. Strip leading notification badge like "(1) ", "(129) "
-            cleanTitle = cleanTitle.replacingOccurrences(of: #"^\(\d+\)\s*"#, with: "", options: .regularExpression)
+            if let badgeRegex = Self.leadingBadgeRegex {
+                cleanTitle = badgeRegex.stringByReplacingMatches(
+                    in: cleanTitle,
+                    options: [],
+                    range: NSRange(location: 0, length: cleanTitle.utf16.count),
+                    withTemplate: ""
+                )
+            }
 
             // 1. Strip YouTube and browser title suffixes
             let ytSuffixes = [
@@ -523,31 +617,13 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             cleanTitle = cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // 2. Strip video clutter tags like (Official Music Video), (Official Audio), [Video], etc.
-            let tagsToRemove = [
-                #"\s*[\(\[]Official\s+Music\s+Video[\)\]]"#,
-                #"\s*[\(\[]Official\s+Video[\)\]]"#,
-                #"\s*[\(\[]Official\s+Audio[\)\]]"#,
-                #"\s*[\(\[]Official\s+HD\s+Video[\)\]]"#,
-                #"\s*[\(\[]Official\s+4K\s+Video[\)\]]"#,
-                #"\s*[\(\[]Music\s+Video[\)\]]"#,
-                #"\s*[\(\[]Lyric\s+Video[\)\]]"#,
-                #"\s*[\(\[]FULL-HD[\)\]]"#,
-                #"\s*[\(\[]4K[\)\]]"#,
-                #"\s*[\(\[]HD[\)\]]"#,
-                #"\s*[\(\[]Video[\)\]]"#,
-                #"\s*[\(\[]Audio[\)\]]"#,
-                #"\s*[\(\[]Lyrics[\)\]]"#,
-                #"\s*[\(\[]Clip\s+Officiel[\)\]]"#
-            ]
-            for pattern in tagsToRemove {
-                if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                    cleanTitle = regex.stringByReplacingMatches(
-                        in: cleanTitle,
-                        options: [],
-                        range: NSRange(location: 0, length: cleanTitle.utf16.count),
-                        withTemplate: ""
-                    ).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
+            for regex in Self.clutterTagRegexes {
+                cleanTitle = regex.stringByReplacingMatches(
+                    in: cleanTitle,
+                    options: [],
+                    range: NSRange(location: 0, length: cleanTitle.utf16.count),
+                    withTemplate: ""
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
             // 3. Separate Artist & Track if formatted as "Artist - Title"
@@ -594,8 +670,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             ]
 
             var foundVideoID: String? = nil
-            let videoIDPattern = #"(?:v=|youtu\.be\/|embed\/|vi\/)([a-zA-Z0-9_-]{11})"#
-            if let regex = try? NSRegularExpression(pattern: videoIDPattern, options: []) {
+            if let regex = Self.youtubeVideoIDRegex {
                 for str in candidateStrings where !str.isEmpty {
                     let range = NSRange(location: 0, length: str.utf16.count)
                     if let match = regex.firstMatch(in: str, options: [], range: range), match.numberOfRanges > 1 {
@@ -609,7 +684,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             }
 
             let ytCacheKey = "YouTube-\(foundVideoID ?? "\(cleanArtist)-\(cleanTitle)")"
-            if let cached = artworkCache[ytCacheKey] {
+            if let cached = cachedArtwork(for: ytCacheKey) {
                 resolvedArtwork = cached
             } else if let vID = foundVideoID {
                 fetchYouTubeThumbnail(videoID: vID, cacheKey: ytCacheKey)
@@ -618,7 +693,9 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
 
             if resolvedArtwork == nil {
                 resolvedArtwork = generateYouTubeArtwork(isMusic: isYTMusic)
-                artworkCache[ytCacheKey] = resolvedArtwork
+                if let resolvedArtwork {
+                    storeArtwork(resolvedArtwork, for: ytCacheKey)
+                }
             }
 
             return ParsedTrackMetadata(
@@ -707,21 +784,27 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         if resolvedArtwork == nil, let rawURL = assetURL {
             let fileURL = (rawURL as NSURL).filePathURL ?? rawURL
             if fileURL.isFileURL {
-                Task { [weak self] in
-                    guard let self else { return }
-                    let asset = AVURLAsset(url: fileURL)
-                    if let items = try? await asset.load(.commonMetadata) {
-                        for item in items {
-                            if item.commonKey?.rawValue == "artwork" {
-                                if let data = try? await item.load(.dataValue), let image = NSImage(data: data) {
-                                    await MainActor.run { [weak self] in
-                                        guard let self else { return }
-                                        if var track = self.currentTrack {
-                                            track.setArtwork(image)
-                                            self.currentTrack = track
+                let assetCacheKey = "Asset-\(fileURL.path)"
+                if let cached = cachedArtwork(for: assetCacheKey) {
+                    resolvedArtwork = cached
+                } else {
+                    Task { [weak self] in
+                        guard let self else { return }
+                        let asset = AVURLAsset(url: fileURL)
+                        if let items = try? await asset.load(.commonMetadata) {
+                            for item in items {
+                                if item.commonKey?.rawValue == "artwork" {
+                                    if let data = try? await item.load(.dataValue), let image = NSImage(data: data) {
+                                        self.storeArtwork(image, for: assetCacheKey)
+                                        await MainActor.run { [weak self] in
+                                            guard let self else { return }
+                                            if var track = self.currentTrack {
+                                                track.setArtwork(image)
+                                                self.currentTrack = track
+                                            }
                                         }
+                                        break
                                     }
-                                    break
                                 }
                             }
                         }
@@ -731,7 +814,13 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         }
 
         if resolvedArtwork == nil {
-            resolvedArtwork = app?.icon
+            let appIconKey = "AppIcon-\(app?.bundleIdentifier ?? appName)"
+            if let cachedIcon = cachedArtwork(for: appIconKey) {
+                resolvedArtwork = cachedIcon
+            } else if let icon = app?.icon {
+                storeArtwork(icon, for: appIconKey)
+                resolvedArtwork = icon
+            }
         }
 
         return ParsedTrackMetadata(
@@ -751,7 +840,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
             guard let self, let data, error == nil, let image = NSImage(data: data) else { return }
 
             DispatchQueue.main.async {
-                self.artworkCache[cacheKey] = image
+                self.storeArtwork(image, for: cacheKey)
                 if var track = self.currentTrack, track.appName.contains("YouTube") {
                     track.setArtwork(image)
                     self.currentTrack = track
@@ -770,18 +859,19 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
                   let html = String(data: data, encoding: .utf8) else { return }
 
             var durationSeconds: TimeInterval = 0
-            if let match = html.range(of: #""approxDurationMs":"([0-9]+)""#, options: .regularExpression) {
-                let matchedStr = String(html[match])
-                let digits = matchedStr.filter { $0.isNumber }
-                if let ms = Double(digits) {
-                    durationSeconds = ms / 1000.0
-                }
-            } else if let match = html.range(of: #""lengthSeconds":"([0-9]+)""#, options: .regularExpression) {
-                let matchedStr = String(html[match])
-                let digits = matchedStr.filter { $0.isNumber }
-                if let sec = Double(digits) {
-                    durationSeconds = sec
-                }
+            let fullRange = NSRange(location: 0, length: html.utf16.count)
+            if let regex = Self.approxDurationRegex,
+               let match = regex.firstMatch(in: html, range: fullRange),
+               match.numberOfRanges > 1,
+               let r = Range(match.range(at: 1), in: html),
+               let ms = Double(html[r]) {
+                durationSeconds = ms / 1000.0
+            } else if let regex = Self.lengthSecondsRegex,
+                      let match = regex.firstMatch(in: html, range: fullRange),
+                      match.numberOfRanges > 1,
+                      let r = Range(match.range(at: 1), in: html),
+                      let sec = Double(html[r]) {
+                durationSeconds = sec
             }
 
             if durationSeconds > 0 {
@@ -914,7 +1004,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         let elapsed  = (info["Playback Position"] as? NSNumber)?.doubleValue ?? 0
 
         let cacheKey = "Spotify-\(title)-\(artist)-\(album)"
-        let cachedArt = artworkCache[cacheKey]
+        let cachedArt = cachedArtwork(for: cacheKey)
         let trackID = info["Track ID"] as? String
 
         var track = NowPlayingInfo(
@@ -978,7 +1068,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         let elapsed  = (info["Elapsed Time"] as? NSNumber)?.doubleValue ?? 0
 
         let cacheKey = "Music-\(title)-\(artist)-\(album)"
-        let cachedArt = artworkCache[cacheKey]
+        let cachedArt = cachedArtwork(for: cacheKey)
 
         var track = NowPlayingInfo(
             title: title,
@@ -1251,7 +1341,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
                 album: album,
                 duration: duration,
                 elapsedTime: elapsed,
-                artwork: self.artworkCache[cacheKey],
+                artwork: self.cachedArtwork(for: cacheKey),
                 isPlaying: true,
                 appName: "Spotify",
                 trackID: trackID.isEmpty ? nil : trackID
@@ -1324,7 +1414,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
                 album: album,
                 duration: duration,
                 elapsedTime: elapsed,
-                artwork: self.artworkCache[cacheKey],
+                artwork: self.cachedArtwork(for: cacheKey),
                 isPlaying: true,
                 appName: "Music",
                 isFavorited: isFav
@@ -1367,8 +1457,8 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
 
             let data = descriptor.data
             if !data.isEmpty, let image = NSImage(data: data) {
+                self?.storeArtwork(image, for: cacheKey)
                 DispatchQueue.main.async {
-                    self?.artworkCache[cacheKey] = image
                     if var track = self?.currentTrack {
                         track.setArtwork(image)
                         self?.currentTrack = track
@@ -1381,8 +1471,8 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
     private func downloadArtwork(from url: URL, cacheKey: String) {
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data, let image = NSImage(data: data) else { return }
+            self?.storeArtwork(image, for: cacheKey)
             DispatchQueue.main.async {
-                self?.artworkCache[cacheKey] = image
                 if var track = self?.currentTrack {
                     track.setArtwork(image)
                     self?.currentTrack = track
@@ -1703,8 +1793,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         var videoID: String? = nil
         if let url = url {
             let str = url.absoluteString
-            let pattern = #"(?:v=|youtu\.be\/|embed\/|vi\/)([a-zA-Z0-9_-]{11})"#
-            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            if let regex = Self.youtubeVideoIDRegex {
                 let range = NSRange(location: 0, length: str.utf16.count)
                 if let match = regex.firstMatch(in: str, options: [], range: range), match.numberOfRanges > 1 {
                     if let r = Range(match.range(at: 1), in: str) {
@@ -1797,7 +1886,7 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         }
 
         let cacheKey = "YouTube-\(parsed.title)-\(parsed.artist)"
-        let artwork = artworkCache[cacheKey] ?? parsed.artwork
+        let artwork = cachedArtwork(for: cacheKey) ?? parsed.artwork
 
         let track = NowPlayingInfo(
             title: parsed.title,
@@ -1812,6 +1901,9 @@ final class MediaObserver: ObservableObject, @unchecked Sendable {
         )
 
         DispatchQueue.main.async {
+            guard Self.shouldPublishTrackUpdate(track, against: self.currentTrack) else {
+                return
+            }
             self.currentTrack = track
             NowPlayingViewModel.shared.sync(with: track)
             self.handlePlaybackStateChange(isPlaying: isPlaying)

@@ -30,6 +30,7 @@ final class HotspotManager: ObservableObject {
 
     private let hotspotQueue = DispatchQueue(label: "com.dynamicnotch.hotspot.worker", qos: .utility)
     private var pollTimer: AnyCancellable?
+    private var workspaceCancellables = Set<AnyCancellable>()
     private var alertedThresholds: Set<Int> = []
     private var simulatedHotspot: HotspotItem? = nil
 
@@ -43,15 +44,34 @@ final class HotspotManager: ObservableObject {
 
     private init() {
         UserDefaults.standard.removeObject(forKey: "hotspotCustomBatteryLevel")
+        setupDisplaySleepObservers()
         startMonitoring()
+    }
+
+    private func setupDisplaySleepObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.publisher(for: NSWorkspace.screensDidSleepNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.pollTimer?.cancel()
+                self?.pollTimer = nil
+            }
+            .store(in: &workspaceCancellables)
+
+        wsCenter.publisher(for: NSWorkspace.screensDidWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.startMonitoring()
+            }
+            .store(in: &workspaceCancellables)
     }
 
     // MARK: - Network & Hotspot Monitoring
 
     func startMonitoring() {
         pollTimer?.cancel()
-        // Check Wi-Fi and Tethering state every 2.0 seconds for responsive live telemetry
-        pollTimer = Timer.publish(every: 2.0, on: .main, in: .common)
+        // Check Wi-Fi and Tethering state every 3.0 seconds with tolerance for energy coalescing
+        pollTimer = Timer.publish(every: 3.0, tolerance: 0.75, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.refreshHotspotState()
@@ -73,11 +93,17 @@ final class HotspotManager: ObservableObject {
             guard let self else { return }
             guard let iface = CWWiFiClient.shared().interface() else {
                 DispatchQueue.main.async {
-                    self.currentWifiSSID = nil
+                    if self.currentWifiSSID != nil {
+                        self.currentWifiSSID = nil
+                    }
                     if let sim = self.simulatedHotspot {
-                        self.currentHotspot = sim
-                        self.isConnectedToHotspot = true
-                    } else if self.isConnectedToHotspot {
+                        if self.currentHotspot != sim {
+                            self.currentHotspot = sim
+                        }
+                        if !self.isConnectedToHotspot {
+                            self.isConnectedToHotspot = true
+                        }
+                    } else if self.isConnectedToHotspot || self.currentHotspot != nil {
                         self.currentHotspot = nil
                         self.isConnectedToHotspot = false
                         self.alertedThresholds.removeAll()
@@ -101,7 +127,7 @@ final class HotspotManager: ObservableObject {
                 return
             }
 
-            // 2. SECOND PRIORITY: Check currently joined network (SSID / lastNetworkJoined)
+            // 2. SECOND PRIORITY: Check currently joined network (SSID / lastNetworkJoined / multi-source resolver)
             var networkSSID = iface.ssid()
             var isNetworkHotspot = false
 
@@ -114,7 +140,18 @@ final class HotspotManager: ObservableObject {
                 }
             }
 
-            if let currentSSID = networkSSID, !currentSSID.isEmpty, currentSSID != "<redacted>" {
+            if networkSSID == nil || networkSSID?.isEmpty == true || networkSSID == "<redacted>" {
+                let fallbackSSID = NetworkObserver.queryCurrentSSID()
+                if !fallbackSSID.isEmpty {
+                    networkSSID = fallbackSSID
+                }
+            }
+
+            if networkSSID == "<redacted>" || networkSSID?.isEmpty == true {
+                networkSSID = nil
+            }
+
+            if let currentSSID = networkSSID, !currentSSID.isEmpty {
                 let isHotspot = isNetworkHotspot || self.checkIsPersonalHotspot(interface: iface, ssid: currentSSID)
                 if isHotspot {
                     let deviceName = self.sanitizeDeviceName(from: currentSSID)
@@ -122,7 +159,9 @@ final class HotspotManager: ObservableObject {
                     let signal = self.estimateSignalBars(from: iface.rssiValue())
 
                     DispatchQueue.main.async {
-                        self.currentWifiSSID = currentSSID
+                        if self.currentWifiSSID != currentSSID {
+                            self.currentWifiSSID = currentSSID
+                        }
                         self.simulatedHotspot = nil
                         self.applyHotspotTelemetry(
                             deviceName: deviceName,
@@ -136,16 +175,22 @@ final class HotspotManager: ObservableObject {
             }
 
             DispatchQueue.main.async {
-                self.currentWifiSSID = networkSSID
+                if self.currentWifiSSID != networkSSID {
+                    self.currentWifiSSID = networkSSID
+                }
                 // 3. THIRD PRIORITY: If user explicitly triggered a debug simulation bench, preserve it
                 if let sim = self.simulatedHotspot {
-                    self.currentHotspot = sim
-                    self.isConnectedToHotspot = true
+                    if self.currentHotspot != sim {
+                        self.currentHotspot = sim
+                    }
+                    if !self.isConnectedToHotspot {
+                        self.isConnectedToHotspot = true
+                    }
                     return
                 }
 
                 // 4. No active hotspot connection
-                if self.isConnectedToHotspot {
+                if self.isConnectedToHotspot || self.currentHotspot != nil {
                     self.currentHotspot = nil
                     self.isConnectedToHotspot = false
                     self.alertedThresholds.removeAll()
@@ -165,8 +210,12 @@ final class HotspotManager: ObservableObject {
             updated.batteryLevel = battery
             updated.signalBars = signalBars
             updated.cellularType = cellularType
-            self.currentHotspot = updated
-            self.isConnectedToHotspot = true
+            if existing != updated {
+                self.currentHotspot = updated
+            }
+            if !self.isConnectedToHotspot {
+                self.isConnectedToHotspot = true
+            }
             checkBatteryThresholds(for: updated)
         } else {
             let newHotspot = HotspotItem(

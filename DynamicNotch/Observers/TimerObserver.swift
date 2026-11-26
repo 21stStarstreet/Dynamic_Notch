@@ -42,7 +42,7 @@ final class TimerObserver: ObservableObject {
     private var cancelledTimerDuration: TimeInterval? = nil
     private var dismissedTimerIDs: Set<String> = []
 
-    private var uiTicker: AnyCancellable?
+    private var uiExpirationWorkItem: DispatchWorkItem?
     private var completionWorkItem: DispatchWorkItem?
 
     private var isTurkish: Bool {
@@ -75,7 +75,7 @@ final class TimerObserver: ObservableObject {
     }
 
     deinit {
-        uiTicker?.cancel()
+        uiExpirationWorkItem?.cancel()
         completionWorkItem?.cancel()
         clockMonitor.stopMonitoring()
         localTimerVM.stop()
@@ -161,12 +161,33 @@ final class TimerObserver: ObservableObject {
             } else {
                 updated.remainingWhenPaused = nil
                 updated.endDate = snapshot.endDate
-                if uiTicker == nil {
-                    startUITicker()
-                }
             }
 
-            self.activeTimer = updated
+            let pausedRemainingChanged: Bool = {
+                switch (existing.remainingWhenPaused, updated.remainingWhenPaused) {
+                case (nil, nil):
+                    return false
+                case (let a?, let b?):
+                    return abs(a - b) > 0.05
+                default:
+                    return true
+                }
+            }()
+
+            let meaningfullyChanged =
+                existing.title != updated.title ||
+                abs(existing.totalDuration - updated.totalDuration) > 0.05 ||
+                existing.isPaused != updated.isPaused ||
+                pausedRemainingChanged ||
+                (!updated.isPaused && abs(existing.endDate.timeIntervalSince(updated.endDate)) > 0.6)
+
+            if meaningfullyChanged {
+                self.activeTimer = updated
+            }
+
+            if !updated.isPaused && (uiExpirationWorkItem == nil || meaningfullyChanged) {
+                startUITicker()
+            }
 
             if updated.isExpired {
                 handleSystemTimerExpiration()
@@ -219,7 +240,26 @@ final class TimerObserver: ObservableObject {
                 updated.endDate = end
             }
         }
-        self.activeTimer = updated
+
+        let pausedRemainingChanged: Bool = {
+            switch (current.remainingWhenPaused, updated.remainingWhenPaused) {
+            case (nil, nil):
+                return false
+            case (let a?, let b?):
+                return abs(a - b) > 0.05
+            default:
+                return true
+            }
+        }()
+
+        let meaningfullyChanged =
+            current.isPaused != updated.isPaused ||
+            pausedRemainingChanged ||
+            (!updated.isPaused && abs(current.endDate.timeIntervalSince(updated.endDate)) > 0.05)
+
+        if meaningfullyChanged {
+            self.activeTimer = updated
+        }
     }
 
     private func handleLocalTimerFinished() {
@@ -416,26 +456,37 @@ final class TimerObserver: ObservableObject {
                 localTimerVM.pausedRemaining = (localTimerVM.pausedRemaining ?? 0) + seconds
             } else if let end = localTimerVM.endDate {
                 localTimerVM.endDate = end.addingTimeInterval(seconds)
+                localTimerVM.rescheduleExpirationIfRunning()
             }
+        }
+
+        if !current.isPaused {
+            startUITicker()
         }
     }
 
-    // MARK: - UI Ticker Loop
+    // MARK: - One-Shot Expiration Wakeup (TimelineView handles per-second UI rendering)
 
     private func startUITicker() {
         stopUITicker()
+        guard let current = activeTimer, !current.isPaused else { return }
 
-        // 0.25s interval ensures fluid countdown without battery/CPU drain
-        uiTicker = Timer.publish(every: 0.25, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.handleUITick()
-            }
+        let remaining = current.endDate.timeIntervalSinceNow
+        if remaining <= 0.05 {
+            handleUITick()
+            return
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.handleUITick()
+        }
+        uiExpirationWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, remaining), execute: work)
     }
 
     private func stopUITicker() {
-        uiTicker?.cancel()
-        uiTicker = nil
+        uiExpirationWorkItem?.cancel()
+        uiExpirationWorkItem = nil
     }
 
     private func handleUITick() {
@@ -453,7 +504,8 @@ final class TimerObserver: ObservableObject {
             return
         }
 
-        // Trigger SwiftUI reactive redraw
-        activeTimer = current
+        if !current.isPaused {
+            startUITicker()
+        }
     }
 }

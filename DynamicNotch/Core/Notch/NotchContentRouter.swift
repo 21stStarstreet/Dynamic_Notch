@@ -23,7 +23,11 @@ struct NotchContentRouter: View {
     private func routedView(for content: NotchState.ContentType) -> some View {
         switch content {
         case .nowPlaying(let info):
-            NowPlayingView(info: info, observer: viewModel.mediaObserver)
+            NowPlayingView(
+                info: info,
+                observer: viewModel.mediaObserver,
+                volumeObserver: viewModel.volumeObserver
+            )
 
         case .download(let primary, let all):
             DownloadProgressView(primary: primary, allDownloads: all)
@@ -183,6 +187,22 @@ struct NotchContentRouter: View {
                 }
             )
 
+        case .shortcutRunning(let item):
+            ShortcutExecutionLiveActivityView(
+                item: item,
+                onStop: {
+                    viewModel.cancelShortcutExecution(id: item.id)
+                }
+            )
+
+        case .shortcutCompleted(let item):
+            ShortcutExecutionAlertView(
+                item: item,
+                onDismiss: {
+                    viewModel.dismissCurrentAlert()
+                }
+            )
+
         case .scribble:
             ScribbleCanvasView(
                 onCommit: { recognizedText in
@@ -269,7 +289,6 @@ struct NotchContentRouter: View {
 
         case .cameraMirror:
             CameraMirrorView(onDismiss: { [weak viewModel] in
-                viewModel?.dismissCurrentAlert()
                 viewModel?.collapseToIdleOrCompact()
             })
 
@@ -556,17 +575,25 @@ struct AppleEjectSymbolView: View {
 }
 
 struct AppleCalendarSymbolView: View {
-    private var dayString: String {
+    private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "d"
-        return formatter.string(from: Date())
-    }
+        return formatter
+    }()
 
-    private var weekdayString: String {
+    private static let weekdayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "tr_TR")
         formatter.dateFormat = "EEE"
-        return formatter.string(from: Date()).uppercased()
+        return formatter
+    }()
+
+    private var dayString: String {
+        Self.dayFormatter.string(from: Date())
+    }
+
+    private var weekdayString: String {
+        Self.weekdayFormatter.string(from: Date()).uppercased()
     }
 
     var body: some View {
@@ -1014,7 +1041,7 @@ struct DesktopCardButtonStyle: ButtonStyle {
     let isHovered: Bool
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.98 : (isHovered ? 1.015 : 1.0))
+            .scaleEffect(configuration.isPressed ? 0.985 : (isHovered ? 1.012 : 1.0))
             .animation(.spring(response: 0.20, dampingFraction: 0.78), value: configuration.isPressed)
             .animation(.spring(response: 0.22, dampingFraction: 0.80), value: isHovered)
     }
@@ -1080,7 +1107,7 @@ typealias ModalCloseButton = NotchCloseButton
 struct DesktopSpacesSwitcherView: View {
 
     @ObservedObject var viewModel: NotchViewModel
-    let boxSize: CGFloat
+    let metrics: QuickActionMenuMetrics
     let onBack: () -> Void
 
     @State private var groups: [DisplaySpacesGroup] = []
@@ -1090,25 +1117,51 @@ struct DesktopSpacesSwitcherView: View {
     @State private var isFooterPressed: Bool = false
     @State private var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
 
+    private let scrollEdgeBleed: CGFloat = 4.0
+
     private var activeSpaces: [DesktopSpace] {
         groups.first(where: { $0.displayUUID == selectedGroupUUID })?.spaces ?? []
+    }
+
+    private var cardSpacing: CGFloat {
+        activeSpaces.count >= 4 ? 6.0 : 7.0
+    }
+
+    private var availableListHeight: CGFloat {
+        let extraHeader: CGFloat = (!isAccessibilityTrusted ? 30.0 : 0.0) + (groups.count > 1 ? 30.0 : 0.0)
+        return max(
+            88.0,
+            metrics.totalBodyHeight - metrics.topClearanceBelowCutout - metrics.bottomInnerPadding - 38.0 - 46.0 - extraHeader
+        )
+    }
+
+    private var needsScroll: Bool {
+        let count = activeSpaces.count
+        guard count > 0 else { return false }
+        let requiredHeight = CGFloat(count) * cardHeightForCount(count)
+            + CGFloat(max(0, count - 1)) * cardSpacing
+            + 4.0
+        return requiredHeight > availableListHeight
     }
 
     var body: some View {
         VStack(spacing: 0) {
             // MARK: - Header Bar (Symmetrical Back, Title, Close)
             headerBar
-                .padding(.bottom, 12)
+                .padding(.horizontal, metrics.horizontalInnerPadding)
+                .padding(.bottom, 10)
 
             // MARK: - Accessibility Notice Pill (if permission required)
             if !isAccessibilityTrusted {
                 accessibilityNoticePill
+                    .padding(.horizontal, metrics.horizontalInnerPadding)
                     .padding(.bottom, 10)
             }
 
             // MARK: - Multi-Display Selector Tabs (if 2+ monitors)
             if groups.count > 1 {
                 displayTabs
+                    .padding(.horizontal, metrics.horizontalInnerPadding)
                     .padding(.bottom, 10)
             }
 
@@ -1122,39 +1175,64 @@ struct DesktopSpacesSwitcherView: View {
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundColor(.white.opacity(0.60))
                 }
+                .padding(.horizontal, metrics.horizontalInnerPadding)
                 .frame(maxHeight: .infinity)
-            } else if activeSpaces.count <= 3 {
-                // Fixed stacked cards for 1 to 3 desktops (Symmetrical, no scrolling, Apple-grade height)
-                VStack(spacing: 8) {
+            } else if !needsScroll {
+                // Non-scrollable fit: render directly without NSClipView so card borders are never sliced
+                VStack(spacing: cardSpacing) {
                     ForEach(activeSpaces) { space in
                         desktopCard(for: space, height: cardHeightForCount(activeSpaces.count))
                     }
                 }
+                .padding(.horizontal, metrics.horizontalInnerPadding)
             } else {
-                // Scrollable list for 4+ desktops
+                // Scrollable list with horizontal & vertical bleed + soft edge fade mask
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 7) {
+                    VStack(spacing: cardSpacing) {
                         ForEach(activeSpaces) { space in
-                            desktopCard(for: space, height: 42)
+                            desktopCard(for: space, height: cardHeightForCount(activeSpaces.count))
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, scrollEdgeBleed)
+                    .padding(.vertical, 5.0)
                 }
-                .frame(maxHeight: 116)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, max(0, metrics.horizontalInnerPadding - scrollEdgeBleed))
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.025),
+                            .init(color: .black, location: 0.90),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .onHover { hovering in
+                    viewModel.setHoveringInteractiveScrollZone(hovering)
+                }
+                .onDisappear {
+                    viewModel.setHoveringInteractiveScrollZone(false)
+                }
             }
 
             Spacer(minLength: 8)
 
             // MARK: - Footer Button: Mission Control (Apple Liquid Glass Pill)
             footerMissionControlButton
+                .padding(.horizontal, metrics.horizontalInnerPadding)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 26)
-        .padding(.bottom, 22)
-        .frame(width: boxSize, height: boxSize)
+        .padding(.top, metrics.topCutoutHeight + metrics.topClearanceBelowCutout)
+        .padding(.bottom, metrics.bottomInnerPadding)
+        .frame(width: metrics.bodyWidth, height: metrics.totalPanelHeight, alignment: .top)
         .onAppear {
             refreshSpaces()
             isAccessibilityTrusted = AXIsProcessTrusted()
+        }
+        .onDisappear {
+            viewModel.setHoveringInteractiveScrollZone(false)
         }
     }
 
@@ -1165,9 +1243,9 @@ struct DesktopSpacesSwitcherView: View {
         case 2:
             return 48.0
         case 3:
-            return 40.0
+            return 44.0
         default:
-            return 42.0
+            return 41.0
         }
     }
 
@@ -1185,7 +1263,7 @@ struct DesktopSpacesSwitcherView: View {
                     .background(
                         Circle()
                             .fill(Color.white.opacity(0.12))
-                            .overlay(Circle().stroke(Color.white.opacity(0.20), lineWidth: 0.5))
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
                     )
             }
             .buttonStyle(.plain)
@@ -1235,9 +1313,12 @@ struct DesktopSpacesSwitcherView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(
-                Capsule()
+                Capsule(style: .continuous)
                     .fill(Color(red: 1.0, green: 0.80, blue: 0.0).opacity(0.18))
-                    .overlay(Capsule().stroke(Color(red: 1.0, green: 0.80, blue: 0.0).opacity(0.35), lineWidth: 0.5))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color(red: 1.0, green: 0.80, blue: 0.0).opacity(0.35), lineWidth: 0.75)
+                    )
             )
         }
         .buttonStyle(.plain)
@@ -1261,11 +1342,11 @@ struct DesktopSpacesSwitcherView: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(
-                            Capsule()
+                            Capsule(style: .continuous)
                                 .fill(isSelected ? Color.white.opacity(0.22) : Color.white.opacity(0.06))
                                 .overlay(
-                                    Capsule()
-                                        .stroke(isSelected ? Color.white.opacity(0.35) : Color.white.opacity(0.10), lineWidth: 0.5)
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(isSelected ? Color.white.opacity(0.35) : Color.white.opacity(0.10), lineWidth: 0.75)
                                 )
                         )
                 }
@@ -1290,16 +1371,16 @@ struct DesktopSpacesSwitcherView: View {
             }
             .foregroundColor(.white.opacity(0.92))
             .frame(maxWidth: .infinity)
-            .frame(height: 34)
+            .frame(height: 36)
             .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                Capsule(style: .continuous)
                     .fill(isFooterHovered ? Color.white.opacity(0.18) : Color.white.opacity(0.10))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(isFooterHovered ? Color.white.opacity(0.32) : Color.white.opacity(0.15), lineWidth: 0.5)
+                        Capsule(style: .continuous)
+                            .strokeBorder(isFooterHovered ? Color.white.opacity(0.32) : Color.white.opacity(0.16), lineWidth: 0.75)
                     )
             )
-            .scaleEffect(isFooterPressed ? 0.98 : (isFooterHovered ? 1.015 : 1.0))
+            .scaleEffect(isFooterPressed ? 0.985 : (isFooterHovered ? 1.012 : 1.0))
         }
         .buttonStyle(.plain)
         .help("Tüm masaüstüleri ve pencereleri görmek için Mission Control'ü aç")
@@ -1327,10 +1408,23 @@ struct DesktopSpacesSwitcherView: View {
 
     private func refreshSpaces() {
         let currentScreen = ScreenHelper.screen(containing: NSEvent.mouseLocation) ?? ScreenHelper.targetScreen
-        let fetched = SkyLightSpaceBridge.shared.fetchAllSpaceGroups(targetScreen: currentScreen)
-        groups = fetched
-        if selectedGroupUUID.isEmpty || !fetched.contains(where: { $0.displayUUID == selectedGroupUUID }) {
-            selectedGroupUUID = fetched.first(where: { $0.isTargetDisplay })?.displayUUID ?? fetched.first?.displayUUID ?? ""
+        let meta = SkyLightSpaceBridge.shared.displayMetadataSnapshot(for: currentScreen)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fetched = SkyLightSpaceBridge.shared.fetchAllSpaceGroups(
+                targetUUID: meta.targetUUID,
+                displayNames: meta.displayNames
+            )
+            DispatchQueue.main.async {
+                if self.groups != fetched {
+                    self.groups = fetched
+                }
+                if self.selectedGroupUUID.isEmpty || !fetched.contains(where: { $0.displayUUID == self.selectedGroupUUID }) {
+                    let nextUUID = fetched.first(where: { $0.isTargetDisplay })?.displayUUID ?? fetched.first?.displayUUID ?? ""
+                    if self.selectedGroupUUID != nextUUID {
+                        self.selectedGroupUUID = nextUUID
+                    }
+                }
+            }
         }
     }
 
@@ -1377,7 +1471,7 @@ struct DesktopSpacesSwitcherView: View {
                 .fill(LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(space.isCurrent ? Color.white.opacity(0.40) : Color.white.opacity(0.18), lineWidth: 0.5)
+                        .strokeBorder(space.isCurrent ? Color.white.opacity(0.40) : Color.white.opacity(0.18), lineWidth: 0.75)
                 )
 
             if space.isFullscreenApp {
@@ -1426,13 +1520,13 @@ struct DesktopSpacesSwitcherView: View {
 
         let strokeColor: Color = isCurrent
             ? Color.blue.opacity(0.55)
-            : Color.white.opacity(isHovered ? 0.24 : 0.10)
+            : Color.white.opacity(isHovered ? 0.24 : 0.12)
 
         RoundedRectangle(cornerRadius: 12, style: .continuous)
             .fill(fillColor)
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(strokeColor, lineWidth: 0.6)
+                    .strokeBorder(strokeColor, lineWidth: isCurrent ? 1.0 : 0.75)
             )
     }
 
@@ -1462,24 +1556,23 @@ struct DesktopSpacesSwitcherView: View {
     }
 }
 
-// MARK: - Quick Action Menu View (Symmetrical Square Dial with iOS Jiggle Customization & macOS Dock Magnification Wave)
+// MARK: - Quick Action Menu View (iOS 26 / macOS 26 Liquid Glass Control Center Host)
 
 struct SquareActionMenuView: View {
 
     @ObservedObject var viewModel: NotchViewModel
-    @ObservedObject private var actionManager = QuickActionManager.shared
-    @State private var hoverPoint: CGPoint? = nil
+    @ObservedObject private var controlCenterManager = ControlCenterManager.shared
 
     private var metrics: QuickActionMenuMetrics {
         QuickActionMenuGeometryEngine.calculate(screen: ScreenHelper.targetScreen)
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             if viewModel.isShowingSpacesSubpanel {
                 DesktopSpacesSwitcherView(
                     viewModel: viewModel,
-                    boxSize: metrics.boxSize,
+                    metrics: metrics,
                     onBack: {
                         withAnimation(.spring(response: 0.42, dampingFraction: 0.66)) {
                             viewModel.isShowingSpacesSubpanel = false
@@ -1493,267 +1586,26 @@ struct SquareActionMenuView: View {
                     )
                 )
             } else {
-                radialDialContent
-                    .opacity(actionManager.selectedSlotForPicker == nil ? 1.0 : 0.0)
-                    .scaleEffect(actionManager.selectedSlotForPicker == nil ? 1.0 : 0.94)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.78), value: actionManager.selectedSlotForPicker)
-                    .transition(
-                        .asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.94)),
-                            removal: .opacity.combined(with: .scale(scale: 0.94))
-                        )
-                    )
-            }
-
-            // MARK: - iOS Control Center Action Picker Modal Sheet
-            if let slotIndex = actionManager.selectedSlotForPicker {
-                ActionPickerSheetView(
-                    actionManager: actionManager,
-                    slotIndex: slotIndex
+                ControlCenterGridView(
+                    viewModel: viewModel,
+                    manager: controlCenterManager,
+                    metrics: metrics
                 )
                 .transition(
                     .asymmetric(
-                        insertion: .scale(scale: 0.92).combined(with: .opacity),
-                        removal: .scale(scale: 0.92).combined(with: .opacity)
+                        insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                        removal: .opacity.combined(with: .scale(scale: 0.96))
                     )
                 )
-                .zIndex(300)
             }
         }
-        .frame(width: metrics.boxSize, height: metrics.boxSize)
-        .clipped()
+        .frame(width: metrics.bodyWidth, height: metrics.totalPanelHeight, alignment: .top)
         .onDisappear {
-            // Dismiss edit mode if menu closes
-            if actionManager.isEditMode {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                    actionManager.isEditMode = false
-                    actionManager.selectedSlotForPicker = nil
-                }
+            viewModel.setKeyFocus(false)
+            if controlCenterManager.isBusyEditing {
+                controlCenterManager.exitEditMode()
             }
         }
-    }
-
-    private var radialDialContent: some View {
-        ZStack {
-            // MARK: - Center Button (Slot 8 - Configurable, defaults to Spaces)
-            let centerAction = actionManager.centerSlot
-            CircularActionItemView(
-                title: centerAction.title,
-                helpText: centerAction.helpText,
-                size: metrics.buttonSize,
-                magnificationScale: 1.0,
-                isEditMode: actionManager.isEditMode,
-                slotIndex: 8,
-                onLongPress: {
-                    withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
-                        actionManager.isEditMode = true
-                    }
-                },
-                onEditTap: {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-                        actionManager.selectedSlotForPicker = 8
-                    }
-                },
-                onResetToDefaults: {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                        actionManager.resetToDefaults()
-                    }
-                }
-            ) {
-                quickActionSymbolView(for: centerAction)
-            } action: {
-                if centerAction == .spaces {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.66)) {
-                        viewModel.isShowingSpacesSubpanel = true
-                    }
-                } else {
-                    actionManager.execute(action: centerAction, viewModel: viewModel)
-                }
-            }
-
-            // MARK: - Radial Dial (8 Buttons, 45° step clockwise from 0° / 12:00)
-            ForEach(0..<8, id: \.self) { index in
-                let angle = Double(index * 45)
-                let action = (index < actionManager.radialSlots.count) ? actionManager.radialSlots[index] : QuickActionManager.defaultRadialSlots[index]
-                dialButton(
-                    index: index,
-                    angleDegrees: angle,
-                    actionType: action
-                )
-            }
-
-            // MARK: - Top Edit Mode Controls (Reset & Done buttons in top corners)
-            if actionManager.isEditMode && actionManager.selectedSlotForPicker == nil {
-                VStack {
-                    HStack {
-                        // Top-Left: Reset to defaults
-                        Button {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                                actionManager.resetToDefaults()
-                            }
-                        } label: {
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(.white.opacity(0.85))
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    Circle()
-                                        .fill(Color(white: 0.20).opacity(0.92))
-                                        .overlay(
-                                            Circle()
-                                                .stroke(Color.white.opacity(0.28), lineWidth: 0.6)
-                                        )
-                                )
-                                .shadow(color: Color.black.opacity(0.3), radius: 3, y: 1)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Varsayılan Araçlara Sıfırla")
-
-                        Spacer()
-
-                        // Top-Right: Done Pill Button
-                        Button {
-                            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .default)
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                                actionManager.isEditMode = false
-                                actionManager.selectedSlotForPicker = nil
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("Bitti")
-                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color(white: 0.20).opacity(0.92))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .stroke(Color.white.opacity(0.35), lineWidth: 0.75)
-                                    )
-                            )
-                            .shadow(color: Color.black.opacity(0.35), radius: 4, y: 1)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Düzenleme Modundan Çık")
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 14)
-
-                    Spacer()
-                }
-                .transition(.asymmetric(
-                    insertion: .scale(scale: 0.85).combined(with: .opacity),
-                    removal: .scale(scale: 0.85).combined(with: .opacity)
-                ))
-                .zIndex(200)
-            }
-        }
-        .frame(width: metrics.boxSize, height: metrics.boxSize)
-        .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            guard !actionManager.isEditMode else { return }
-            switch phase {
-            case .active(let loc):
-                hoverPoint = loc
-            case .ended:
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                    hoverPoint = nil
-                }
-            }
-        }
-        .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.82), value: hoverPoint)
-    }
-
-    private func magnificationScale(forAngle angleDeg: Double) -> CGFloat {
-        guard let hoverPoint = hoverPoint else { return 1.0 }
-
-        let boxCenter = CGPoint(x: metrics.boxSize / 2.0, y: metrics.boxSize / 2.0)
-        let dxCenter = hoverPoint.x - boxCenter.x
-        let dyCenter = hoverPoint.y - boxCenter.y
-        let distFromCenter = hypot(dxCenter, dyCenter)
-
-        // Exclude the middle button: if cursor is hovering over the center button (< 24pt), outer buttons rest at 1.0x.
-        // Between 24pt and 42pt, smoothly blend the magnification in.
-        let centerDeadzone: CGFloat = 24.0
-        let centerRampDistance: CGFloat = 18.0
-        guard distFromCenter > centerDeadzone else { return 1.0 }
-        let centerFade = min(max((distFromCenter - centerDeadzone) / centerRampDistance, 0.0), 1.0)
-
-        // Cursor angle in radians measured clockwise from top (12:00)
-        var cursorAngleRad = atan2(dxCenter, -dyCenter)
-        if cursorAngleRad < 0 {
-            cursorAngleRad += (2.0 * .pi)
-        }
-        let cursorAngleDeg = cursorAngleRad * 180.0 / .pi
-
-        // Shortest angular difference to this button's position [0, 180]
-        let rawDiff = abs(cursorAngleDeg - angleDeg)
-        let angularDiff = min(rawDiff, 360.0 - rawDiff)
-
-        // Continuous macOS Dock wave: covers active button and softly elevates adjacent neighbors (68° span)
-        let angularInfluenceSpan: Double = 68.0
-        guard angularDiff < angularInfluenceSpan else { return 1.0 }
-
-        let normalizedAngular = angularDiff / angularInfluenceSpan
-        let angularFalloff = CGFloat(0.5 * (1.0 + cos(.pi * normalizedAngular)))
-
-        // Radial corridor: allows the wave to be fluidly triggered anywhere around the buttons
-        // (inside the ring, on the buttons, and throughout the outer perimeter of the card)
-        let radialDistance = abs(distFromCenter - metrics.circleRadius)
-        let radialInfluenceBand: CGFloat = 72.0
-        let radialFactor = max(0.25, 1.0 - pow(min(radialDistance / radialInfluenceBand, 1.0), 1.8))
-
-        let maxScaleBoost: CGFloat = 0.34 // 1.0 -> 1.34x peak scale
-        let scaleBoost = maxScaleBoost * angularFalloff * radialFactor * centerFade
-
-        return 1.0 + scaleBoost
-    }
-
-    @ViewBuilder
-    private func dialButton(
-        index: Int,
-        angleDegrees: Double,
-        actionType: QuickActionType
-    ) -> some View {
-        let radians = angleDegrees * .pi / 180.0
-        let xOffset = metrics.circleRadius * CGFloat(sin(radians))
-        let yOffset = -metrics.circleRadius * CGFloat(cos(radians))
-        let scale = actionManager.isEditMode ? 1.0 : magnificationScale(forAngle: angleDegrees)
-
-        CircularActionItemView(
-            title: actionType.title,
-            helpText: actionType.helpText,
-            size: metrics.buttonSize,
-            magnificationScale: scale,
-            isEditMode: actionManager.isEditMode,
-            slotIndex: index,
-            onLongPress: {
-                withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
-                    actionManager.isEditMode = true
-                }
-            },
-            onEditTap: {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-                    actionManager.selectedSlotForPicker = index
-                }
-            },
-            onResetToDefaults: {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                    actionManager.resetToDefaults()
-                }
-            }
-        ) {
-            quickActionSymbolView(for: actionType)
-        } action: {
-            actionManager.execute(action: actionType, viewModel: viewModel)
-        }
-        .offset(x: xOffset, y: yOffset)
-        .zIndex(scale)
     }
 }
 
@@ -2616,6 +2468,301 @@ struct CameraMirrorView: View {
         }
         .onDisappear {
             cameraManager.stopSession()
+        }
+    }
+}
+
+// MARK: - Shortcuts Dynamic Island Live Activity & Completion HUD
+
+struct ShortcutCompactProgressRing: View {
+    var size: CGFloat = 16.5
+    var lineWidth: CGFloat = 2.0
+    var accentColor: Color = Color(red: 0.42, green: 0.36, blue: 0.96)
+
+    @State private var isSpinning = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(accentColor.opacity(0.24), lineWidth: lineWidth)
+                .frame(width: size, height: size)
+
+            Circle()
+                .trim(from: 0.08, to: 0.72)
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.95), accentColor],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .frame(width: size, height: size)
+                .rotationEffect(.degrees(isSpinning ? 360 : 0))
+                .animation(.linear(duration: 0.95).repeatForever(autoreverses: false), value: isSpinning)
+        }
+        .onAppear {
+            isSpinning = true
+        }
+        .onDisappear {
+            isSpinning = false
+        }
+    }
+}
+
+struct ShortcutExecutionLiveActivityView: View {
+    let item: ShortcutExecutionItem
+    let onStop: () -> Void
+
+    @State private var isHoveringStop = false
+
+    private let shortcutPurpleStart = Color(red: 0.39, green: 0.34, blue: 0.97)
+    private let shortcutPurpleEnd   = Color(red: 0.24, green: 0.18, blue: 0.88)
+    private let subtitleLavender    = Color(red: 0.67, green: 0.62, blue: 1.00)
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [shortcutPurpleStart, shortcutPurpleEnd],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 34, height: 34)
+                    .shadow(color: shortcutPurpleStart.opacity(0.42), radius: 4, y: 1.5)
+
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 34, height: 34)
+
+                ZStack {
+                    Circle()
+                        .fill(Color.black)
+                        .frame(width: 14, height: 14)
+
+                    ShortcutCompactProgressRing(size: 11, lineWidth: 1.6, accentColor: subtitleLavender)
+                }
+                .offset(x: 3, y: 3)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                TimelineView(.periodic(from: item.startedAt, by: 1.0)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(item.startedAt)))
+                    let formatted = String(format: "%d:%02d", elapsed / 60, elapsed % 60)
+                    Text("Çalıştırılıyor · \(formatted)")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(subtitleLavender)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: onStop) {
+                Text("Durdur")
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(Color(red: 1.0, green: 0.42, blue: 0.38))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(isHoveringStop ? 0.28 : 0.20))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(
+                                        Color(red: 1.0, green: 0.36, blue: 0.32).opacity(isHoveringStop ? 0.42 : 0.28),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHoveringStop = hovering
+                }
+            }
+        }
+        .frame(height: 52)
+    }
+}
+
+struct ShortcutExecutionAlertView: View {
+    let item: ShortcutExecutionItem
+    let onDismiss: () -> Void
+
+    @State private var didCopyOutput = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
+
+    private let shortcutPurpleStart = Color(red: 0.39, green: 0.34, blue: 0.97)
+    private let shortcutPurpleEnd   = Color(red: 0.24, green: 0.18, blue: 0.88)
+    private let subtitleLavender    = Color(red: 0.67, green: 0.62, blue: 1.00)
+
+    private var isFailed: Bool {
+        item.phase == .failed
+    }
+
+    private var statusTitle: String {
+        if isFailed { return "Kestirme Başarısız" }
+        return item.usedURLSchemeFallback ? "Kestirmeler'de Açıldı" : "Kestirme Tamamlandı"
+    }
+
+    var body: some View {
+        let output = item.trimmedOutput
+        let hasOutput = (output != nil)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                ZStack(alignment: .bottomTrailing) {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [shortcutPurpleStart, shortcutPurpleEnd],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 34, height: 34)
+                        .shadow(color: shortcutPurpleStart.opacity(0.40), radius: 4, y: 1.5)
+
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+
+                    ZStack {
+                        Circle()
+                            .fill(Color.black)
+                            .frame(width: 14, height: 14)
+
+                        Image(systemName: isFailed ? "xmark.circle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(isFailed ? .notchRed : Color(red: 0.20, green: 0.82, blue: 0.40))
+                    }
+                    .offset(x: 3, y: 3)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(statusTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+
+                    Text(item.name)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(isFailed ? .notchRed.opacity(0.90) : subtitleLavender)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Button(action: onDismiss) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(width: 24, height: 24)
+
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.white.opacity(0.60))
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let output {
+                HStack(spacing: 6) {
+                    Text(output)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if let url = item.detectedURL {
+                        Button {
+                            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                            NSWorkspace.shared.open(url)
+                            onDismiss()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.up.forward")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text("Aç")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule(style: .continuous).fill(shortcutPurpleStart.opacity(0.85)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        copyOutput(output)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: didCopyOutput ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(didCopyOutput ? "Kopyalandı" : "Kopyala")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(didCopyOutput ? .black.opacity(0.90) : .white.opacity(0.92))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(didCopyOutput ? Color(red: 0.20, green: 0.82, blue: 0.40) : Color.white.opacity(0.14))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
+                )
+            }
+        }
+        .frame(height: hasOutput ? 84 : 52)
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+    }
+
+    private func copyOutput(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+        withAnimation(.easeOut(duration: 0.16)) {
+            didCopyOutput = true
+        }
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                didCopyOutput = false
+            }
         }
     }
 }

@@ -6,10 +6,12 @@
 // behavior on demand.
 
 import SwiftUI
+import AppKit
 
 struct SettingsView: View {
 
     var viewModel: NotchViewModel?
+    @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage("notchEnabled")          private var notchEnabled: Bool = true
     @AppStorage("showNowPlaying")        private var showNowPlaying: Bool = true
@@ -143,12 +145,18 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                HStack {
+                HStack(spacing: 12) {
                     Text("Genişlik Çarpanı")
-                    Slider(value: $widthMultiplier, in: 0.8...1.4, step: 0.05)
+                    SettingsLiquidGlassSlider(
+                        value: $widthMultiplier,
+                        range: 0.8...1.4,
+                        step: 0.05,
+                        colorScheme: colorScheme
+                    )
                     Text("\(Int(round(widthMultiplier * 100)))%")
                         .font(.system(.body, design: .monospaced))
                         .frame(width: 48, alignment: .trailing)
+                        .contentTransition(.numericText())
                 }
             }
 
@@ -239,6 +247,89 @@ struct SettingsView: View {
         .frame(width: 440, height: 635)
         .onAppear {
             spotifyService.refreshPermissionStatus()
+        }
+    }
+}
+
+private struct SettingsLiquidGlassSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let colorScheme: ColorScheme
+
+    @State private var isHovering: Bool = false
+    @State private var isDragging: Bool = false
+    @State private var lastSnappedKey: Int? = nil
+
+    private var span: Double {
+        max(range.upperBound - range.lowerBound, 0.0001)
+    }
+
+    private var progressFraction: Double {
+        min(max((value - range.lowerBound) / span, 0.0), 1.0)
+    }
+
+    private func snappedValue(for fraction: Double) -> (value: Double, key: Int) {
+        let clampedFraction = min(max(fraction, 0.0), 1.0)
+        let raw = range.lowerBound + clampedFraction * span
+        let stepped = step > 0 ? ((raw / step).rounded() * step) : raw
+        let clamped = min(max(stepped, range.lowerBound), range.upperBound)
+        let clean = (clamped * 100.0).rounded() / 100.0
+        let key = Int(round(clean * 100.0))
+        return (clean, key)
+    }
+
+    var body: some View {
+        LiquidGlassTrackBar(
+            progressFraction: progressFraction,
+            tint: .accentColor,
+            isHovering: isHovering,
+            isDragging: isDragging,
+            axis: .horizontal,
+            theme: colorScheme == .dark ? .darkCard : .lightSurface,
+            metrics: .standard,
+            onDragChanged: { fraction in
+                if !isDragging {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                        isDragging = true
+                    }
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                }
+                let snapped = snappedValue(for: fraction)
+                if snapped.key != lastSnappedKey {
+                    if lastSnappedKey != nil {
+                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                    }
+                    lastSnappedKey = snapped.key
+                    withAnimation(.interactiveSpring(response: 0.16, dampingFraction: 0.84)) {
+                        value = snapped.value
+                    }
+                }
+            },
+            onDragEnded: { fraction in
+                let snapped = snappedValue(for: fraction)
+                withAnimation(.interactiveSpring(response: 0.16, dampingFraction: 0.84)) {
+                    value = snapped.value
+                }
+                lastSnappedKey = nil
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                    isDragging = false
+                }
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+            }
+        )
+        .frame(height: 20)
+        .onHover { hovering in
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+                isHovering = hovering
+            }
+            LiquidGlassSliderCursor.setPointingHand(hovering)
+        }
+        .onDisappear {
+            isHovering = false
+            isDragging = false
+            lastSnappedKey = nil
+            LiquidGlassSliderCursor.resetIfPointingHand()
         }
     }
 }

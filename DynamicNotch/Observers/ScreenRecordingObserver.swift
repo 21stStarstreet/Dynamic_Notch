@@ -37,7 +37,8 @@ final class ScreenRecordingObserver: ObservableObject {
     @Published private(set) var recordingStartDate: Date? = nil
 
     private var isSimulating: Bool = false
-    private var timer: Timer?
+    private var pollTimer: DispatchSourceTimer?
+    private var currentPollInterval: TimeInterval = 0
     private var workspaceObservers: [NSObjectProtocol] = []
 
     init() {
@@ -45,7 +46,8 @@ final class ScreenRecordingObserver: ObservableObject {
     }
 
     deinit {
-        timer?.invalidate()
+        pollTimer?.cancel()
+        pollTimer = nil
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -53,10 +55,7 @@ final class ScreenRecordingObserver: ObservableObject {
     }
 
     private func startMonitoring() {
-        // Periodic background fallback check (every 1.0s)
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.checkRecordingState()
-        }
+        schedulePollTimer(interval: 2.0)
 
         // Instant reaction via NSWorkspace notifications
         let center = NSWorkspace.shared.notificationCenter
@@ -96,7 +95,49 @@ final class ScreenRecordingObserver: ObservableObject {
         }
         workspaceObservers.append(termObs)
 
+        let sleepObs = center.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.stopPollTimer()
+        }
+        workspaceObservers.append(sleepObs)
+
+        let wakeObs = center.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.schedulePollTimer(interval: self.isRecording ? 1.0 : 2.0)
+            self.checkRecordingState()
+        }
+        workspaceObservers.append(wakeObs)
+
         checkRecordingState()
+    }
+
+    private func schedulePollTimer(interval: TimeInterval) {
+        guard pollTimer == nil || abs(currentPollInterval - interval) > 0.1 else { return }
+        stopPollTimer()
+        currentPollInterval = interval
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let intervalMs = Int(interval * 1000)
+        let leewayMs = interval > 1.5 ? 400 : 200
+        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
+        timer.setEventHandler { [weak self] in
+            self?.checkRecordingState()
+        }
+        timer.resume()
+        pollTimer = timer
+    }
+
+    private func stopPollTimer() {
+        pollTimer?.cancel()
+        pollTimer = nil
+        currentPollInterval = 0
     }
 
     private func checkRecordingState() {
@@ -114,6 +155,7 @@ final class ScreenRecordingObserver: ObservableObject {
                         self.recordingStartDate = nil
                         self.isRecording = false
                     }
+                    self.schedulePollTimer(interval: active ? 1.0 : 2.0)
                 }
             }
         }
@@ -129,14 +171,14 @@ final class ScreenRecordingObserver: ObservableObject {
             return (false, nil)
         }
 
-        let candidates = findCandidateRecordingPIDs()
-
         // 1. Toolbar & Countdown Suppression:
         // When the screenshot overlay (toolbar or countdown window) is active and frontmost,
-        // recording has NOT started yet.
+        // recording has NOT started yet. Skip process scan completely!
         if let app = screencaptureApp, app.isActive {
             return (false, nil)
         }
+
+        let candidates = findCandidateRecordingPIDs()
 
         // If no candidate capture processes exist at all, recording cannot be active
         guard !candidates.isEmpty else {

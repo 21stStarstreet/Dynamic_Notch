@@ -31,6 +31,7 @@ final class BrightnessObserver: ObservableObject {
 
     private let workerQueue = DispatchQueue(label: "com.dynamicnotch.brightness.worker", qos: .userInteractive)
     private var pollTimer: DispatchSourceTimer?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var lastReportedBrightness: Float = -1.0
     private var lastActivityTime: Date = .distantPast
 
@@ -41,13 +42,21 @@ final class BrightnessObserver: ObservableObject {
 
     init() {
         loadDisplayServices()
-        seedInitialBrightness()
-        startPolling()
+        if getBrightnessFunc != nil {
+            seedInitialBrightness()
+            startPolling()
+        }
+        setupDisplaySleepObservers()
     }
 
     deinit {
         pollTimer?.cancel()
         pollTimer = nil
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     // MARK: - Framework Binding
@@ -68,16 +77,17 @@ final class BrightnessObserver: ObservableObject {
 
     func setBrightness(_ newBrightness: Float) {
         let clamped = max(0.0, min(1.0, newBrightness))
-        lastReportedBrightness = clamped
-        lastActivityTime = Date()
-
         workerQueue.async { [weak self] in
             guard let self, let setBrightness = self.setBrightnessFunc else { return }
+            self.lastReportedBrightness = clamped
+            self.lastActivityTime = Date()
             let displayID = CGMainDisplayID()
             let status = setBrightness(displayID, clamped)
             if status == 0 {
                 DispatchQueue.main.async {
-                    self.brightness = clamped
+                    if abs(self.brightness - clamped) >= 0.001 {
+                        self.brightness = clamped
+                    }
                     self.brightnessChangeEvent = clamped
                 }
             }
@@ -85,6 +95,27 @@ final class BrightnessObserver: ObservableObject {
     }
 
     // MARK: - Polling & Intent Filtering
+
+    private func setupDisplaySleepObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.stopPolling()
+        }
+        let wakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.getBrightnessFunc != nil else { return }
+            self.seedInitialBrightness()
+            self.startPolling()
+        }
+        workspaceObservers.append(contentsOf: [sleepObs, wakeObs])
+    }
 
     private func readCurrentBrightness() -> Float? {
         guard let getBrightness = getBrightnessFunc else { return nil }
@@ -99,24 +130,37 @@ final class BrightnessObserver: ObservableObject {
         workerQueue.async { [weak self] in
             guard let self else { return }
             if let current = self.readCurrentBrightness() {
+                self.lastReportedBrightness = current
                 DispatchQueue.main.async {
-                    self.brightness = current
-                    self.lastReportedBrightness = current
+                    if abs(self.brightness - current) >= 0.001 {
+                        self.brightness = current
+                    }
                 }
             }
         }
     }
 
     private func startPolling() {
-        pollTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: workerQueue)
-        // Adaptive 100ms background polling keeps F1/F2 keys instant without blocking Main RunLoop
-        timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
-        timer.setEventHandler { [weak self] in
-            self?.evaluateBrightnessOnWorker()
+        guard getBrightnessFunc != nil else { return }
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.pollTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: self.workerQueue)
+            // Adaptive 100ms background polling keeps F1/F2 keys instant without blocking Main RunLoop
+            timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(25))
+            timer.setEventHandler { [weak self] in
+                self?.evaluateBrightnessOnWorker()
+            }
+            timer.resume()
+            self.pollTimer = timer
         }
-        timer.resume()
-        pollTimer = timer
+    }
+
+    private func stopPolling() {
+        workerQueue.async { [weak self] in
+            self?.pollTimer?.cancel()
+            self?.pollTimer = nil
+        }
     }
 
     private func evaluateBrightnessOnWorker() {
@@ -126,7 +170,9 @@ final class BrightnessObserver: ObservableObject {
         if lastReportedBrightness < 0 {
             lastReportedBrightness = current
             DispatchQueue.main.async {
-                self.brightness = current
+                if abs(self.brightness - current) >= 0.001 {
+                    self.brightness = current
+                }
             }
             return
         }
@@ -137,7 +183,9 @@ final class BrightnessObserver: ObservableObject {
             lastReportedBrightness = current
             lastActivityTime = Date()
             DispatchQueue.main.async {
-                self.brightness = current
+                if abs(self.brightness - current) >= 0.001 {
+                    self.brightness = current
+                }
                 self.brightnessChangeEvent = current
             }
         }

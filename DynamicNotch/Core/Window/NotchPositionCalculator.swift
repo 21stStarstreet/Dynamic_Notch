@@ -252,8 +252,8 @@ struct NotchPositionCalculator {
     /// Fixed-canvas frame for the borderless NSWindow so AppKit never has to call
     /// `window.setFrame(...)` during spring animations (eliminating NSHostingView backing-store jitter).
     static func fixedCanvasFrame(for screen: NSScreen) -> NSRect {
-        let canvasWidth  = ceil(min(max(screen.frame.width * 0.64, 620.0), 960.0))
-        let canvasHeight: CGFloat = 380.0
+        let canvasWidth  = ceil(min(max(screen.frame.width * 0.70, 680.0), 1160.0))
+        let canvasHeight = ceil(min(max(screen.frame.height * 0.65, 560.0), 660.0))
         let x = (screen.frame.width - canvasWidth) / 2.0 + screen.frame.origin.x
         let y = screen.frame.maxY - canvasHeight
 

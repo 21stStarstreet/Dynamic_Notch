@@ -1,7 +1,8 @@
 // NetworkObserver.swift
 // DynamicNotch / Observers
 //
-// Monitors Wi-Fi and VPN connectivity changes via Network.framework.
+// Monitors Wi-Fi and VPN connectivity changes via Network.framework,
+// CoreWLAN CWEventDelegate, CoreLocation TCC activation, and SCDynamicStore.
 //
 // Engineering details
 // ───────────────────
@@ -11,14 +12,18 @@
 //   "Wi-Fi Bağlandı" alert every time it starts up.
 // • Subsequent path updates are diffed against the previous state to emit
 //   precise transition events (.wifiConnected, .wifiDisconnected, .vpnConnected).
-// • Since macOS Sonoma (14.0+), CWWiFiClient.ssid() returns nil unless Location
-//   Services permission is granted. We gracefully fall back to an empty string,
-//   and NetworkAlertView hides the subtitle line when SSID is empty.
+// • Since macOS Sonoma (14.0+) / Sequoia (15.0+), CWWiFiClient.ssid() requires
+//   Location Services permission AND an active CoreLocation/TCC session wake.
+//   We verify Location authorization, trigger a brief 1.5s location wake pulse,
+//   monitor CoreWLAN SSID/BSSID/link/power events, and resolve SSID across
+//   multiple authentic system sources without falling back to unrelated saved lists.
 
 import Foundation
 import Network
 import CoreWLAN
 import CoreLocation
+import SystemConfiguration
+import AppKit
 import Darwin
 
 enum NetworkEvent: Equatable {
@@ -29,7 +34,7 @@ enum NetworkEvent: Equatable {
     case internetRestored
 }
 
-final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelegate {
+final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelegate, CWEventDelegate {
 
     @Published private(set) var hasInternetConnection: Bool          = true
     @Published private(set) var isConnectedToWifi:     Bool          = false
@@ -46,79 +51,328 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
     )
 
     private let locationManager = CLLocationManager()
+    private var locationPulseStopWorkItem: DispatchWorkItem? = nil
+    private var ssidRetryWorkItem: DispatchWorkItem? = nil
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var defaultCenterObservers: [NSObjectProtocol] = []
+
     private var hasSeededInitialState: Bool = false
     private var wasInternetConnected:  Bool = true
 
     override init() {
         super.init()
-        locationManager.delegate = self
-        if locationManager.authorizationStatus == .notDetermined {
-            locationManager.requestWhenInUseAuthorization()
-        }
+        setupLocationAuthorization()
+        setupCoreWLANMonitoring()
+        setupLifecycleObservers()
         startMonitoring()
     }
 
     deinit {
         monitor.cancel()
+        locationPulseStopWorkItem?.cancel()
+        ssidRetryWorkItem?.cancel()
+        CWWiFiClient.shared().delegate = nil
+        let eventTypes: [CWEventType] = [
+            .ssidDidChange,
+            .bssidDidChange,
+            .linkDidChange,
+            .powerDidChange,
+            .modeDidChange
+        ]
+        for eventType in eventTypes {
+            try? CWWiFiClient.shared().stopMonitoringEvent(with: eventType)
+        }
+        for token in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        for token in defaultCenterObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
-    // MARK: - CoreLocation Authorization Delegate
+    // MARK: - CoreLocation Lifecycle & TCC Activation
+
+    private func isLocationAuthorized(_ status: CLAuthorizationStatus) -> Bool {
+        status == .authorizedAlways || status == .authorized || status.rawValue == 3 || status.rawValue == 4
+    }
+
+    private func setupLocationAuthorization() {
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+
+        let status = locationManager.authorizationStatus
+        if status == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+            locationManager.requestAlwaysAuthorization()
+        } else if isLocationAuthorized(status) {
+            wakeLocationSessionForCoreWLAN()
+        }
+    }
+
+    private func wakeLocationSessionForCoreWLAN() {
+        let performWake = { [weak self] in
+            guard let self else { return }
+            self.locationPulseStopWorkItem?.cancel()
+            self.locationManager.startUpdatingLocation()
+            let stopItem = DispatchWorkItem { [weak self] in
+                self?.locationManager.stopUpdatingLocation()
+            }
+            self.locationPulseStopWorkItem = stopItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: stopItem)
+        }
+
+        if Thread.isMainThread {
+            performWake()
+        } else {
+            DispatchQueue.main.async(execute: performWake)
+        }
+    }
+
+    private func stopLocationPulse() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.locationPulseStopWorkItem?.cancel()
+            self.locationPulseStopWorkItem = nil
+            self.locationManager.stopUpdatingLocation()
+        }
+    }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        if status == .authorizedAlways || status == .authorized {
-            let freshSSID = resolveCurrentSSID()
-            if !freshSSID.isEmpty {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.wifiSSID = freshSSID
-                    if self.isConnectedToWifi {
-                        self.event = .wifiConnected(freshSSID)
-                    }
-                }
-            }
+        if isLocationAuthorized(status) {
+            wakeLocationSessionForCoreWLAN()
+            refreshSSIDIfNeeded(emitEventIfChanged: hasSeededInitialState)
         }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        stopLocationPulse()
+        refreshSSIDIfNeeded()
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        stopLocationPulse()
+        refreshSSIDIfNeeded()
+    }
+
+    // MARK: - CoreWLAN CWEventDelegate & Lifecycle Monitoring
+
+    private func setupCoreWLANMonitoring() {
+        let client = CWWiFiClient.shared()
+        client.delegate = self
+        let eventTypes: [CWEventType] = [
+            .ssidDidChange,
+            .bssidDidChange,
+            .linkDidChange,
+            .powerDidChange,
+            .modeDidChange
+        ]
+        for eventType in eventTypes {
+            try? client.startMonitoringEvent(with: eventType)
+        }
+    }
+
+    private func setupLifecycleObservers() {
+        let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshSSIDIfNeeded(emitEventIfChanged: false)
+        }
+        workspaceObservers.append(wakeToken)
+
+        let activeToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshSSIDIfNeeded(emitEventIfChanged: false)
+        }
+        defaultCenterObservers.append(activeToken)
+    }
+
+    func ssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshSSIDIfNeeded(emitEventIfChanged: true)
+    }
+
+    func bssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshSSIDIfNeeded(emitEventIfChanged: true)
+    }
+
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshSSIDIfNeeded(emitEventIfChanged: true)
+    }
+
+    func powerStateDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshSSIDIfNeeded(emitEventIfChanged: true)
     }
 
     // MARK: - SSID Multi-Source Resolution
 
-    func activeWiFiInterfaceName() -> String {
+    private static func cleanedSSID(_ candidate: String?) -> String? {
+        guard let raw = candidate else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        let rejectedExact: Set<String> = ["<redacted>", "null", "(null)", "n/a", "none", "off"]
+        if rejectedExact.contains(lower) ||
+           lower.contains("<redacted>") ||
+           lower.contains("not associated") ||
+           lower.contains("error") {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func queryActiveWiFiInterfaceName() -> String {
         if let iface = CWWiFiClient.shared().interface()?.interfaceName, !iface.isEmpty {
             return iface
+        }
+        if let firstIface = CWWiFiClient.shared().interfaces()?.first?.interfaceName, !firstIface.isEmpty {
+            return firstIface
         }
         return "en0"
     }
 
+    func activeWiFiInterfaceName() -> String {
+        Self.queryActiveWiFiInterfaceName()
+    }
+
     func resolveCurrentSSID() -> String {
-        // 1. Primary: CoreWLAN Direct API
-        let client = CWWiFiClient.shared()
-        if let iface = client.interface(), let s = iface.ssid(), !s.isEmpty, s != "<redacted>" {
-            return s
+        Self.queryCurrentSSID()
+    }
+
+    static func queryCurrentSSID() -> String {
+        let ifaceName = queryActiveWiFiInterfaceName()
+        let sharedClient = CWWiFiClient.shared()
+        let freshClient = CWWiFiClient()
+
+        // Collect unique candidate CWInterface instances
+        var candidateInterfaces: [CWInterface] = []
+        var seenPointers = Set<ObjectIdentifier>()
+        let rawInterfaces: [CWInterface?] = [
+            sharedClient.interface(),
+            sharedClient.interface(withName: ifaceName),
+            freshClient.interface(),
+            freshClient.interface(withName: ifaceName)
+        ] + (sharedClient.interfaces() ?? []) + (freshClient.interfaces() ?? [])
+
+        for iface in rawInterfaces.compactMap({ $0 }) {
+            let oid = ObjectIdentifier(iface)
+            if !seenPointers.contains(oid) {
+                seenPointers.insert(oid)
+                candidateInterfaces.append(iface)
+            }
         }
-        if let ifaces = client.interfaces() {
-            for iface in ifaces {
-                if let s = iface.ssid(), !s.isEmpty, s != "<redacted>" {
-                    return s
+
+        // Source 1: CoreWLAN Direct API (shared, fresh, and named interface queries)
+        for iface in candidateInterfaces {
+            if let valid = cleanedSSID(iface.ssid()) {
+                return valid
+            }
+        }
+
+        // Source 2: CoreWLAN lastNetworkJoined, cachedScanResults() BSSID match, and Tether Device
+        for iface in candidateInterfaces {
+            let selLast = Selector(("lastNetworkJoined"))
+            if iface.responds(to: selLast),
+               let net = iface.perform(selLast)?.takeUnretainedValue() as? CWNetwork,
+               let valid = cleanedSSID(net.ssid) {
+                return valid
+            }
+
+            if let currentBSSID = iface.bssid()?.lowercased(),
+               let cached = iface.cachedScanResults() {
+                for network in cached {
+                    if let netBSSID = network.bssid?.lowercased(),
+                       netBSSID == currentBSSID,
+                       let valid = cleanedSSID(network.ssid) {
+                        return valid
+                    }
+                }
+            }
+
+            for tetherSelectorName in ["lastTetherDeviceJoined", "tetherDevice"] {
+                let sel = Selector((tetherSelectorName))
+                if iface.responds(to: sel),
+                   let obj = iface.perform(sel)?.takeUnretainedValue() as? NSObject,
+                   obj.responds(to: Selector(("deviceName"))),
+                   let deviceName = obj.value(forKey: "deviceName") as? String,
+                   let valid = cleanedSSID(deviceName) {
+                    return valid
                 }
             }
         }
 
-        let ifaceName = activeWiFiInterfaceName()
-
-        // 2. System networksetup query
-        if let airportSSID = fetchAirportNetworkSSID(interface: ifaceName), !airportSSID.isEmpty {
-            return airportSSID
+        // Source 3: SCDynamicStore Live AirPort State
+        if let storeSSID = fetchSCDynamicStoreSSID(interface: ifaceName) {
+            return storeSSID
         }
 
-        // 3. DHCP Domain Name & Preferred Networks Correlation
-        if let dhcpSSID = fetchDHCPCorrelatedSSID(interface: ifaceName), !dhcpSSID.isEmpty {
-            return dhcpSSID
+        // Source 4: ipconfig getsummary <interface>
+        if let ipconfigSSID = fetchIpconfigSummarySSID(interface: ifaceName) {
+            return ipconfigSSID
+        }
+
+        // Source 5: networksetup -getairportnetwork <interface>
+        if let airportSSID = fetchAirportNetworkSSID(interface: ifaceName) {
+            return airportSSID
         }
 
         return ""
     }
 
-    private func fetchAirportNetworkSSID(interface: String) -> String? {
+    private static func fetchSCDynamicStoreSSID(interface: String) -> String? {
+        let key = "State:/Network/Interface/\(interface)/AirPort" as CFString
+        guard let dict = SCDynamicStoreCopyValue(nil, key) as? [String: Any] else {
+            return nil
+        }
+
+        if let valid = cleanedSSID(dict["SSID_STR"] as? String) {
+            return valid
+        }
+
+        if let data = dict["SSID"] as? Data,
+           let decoded = String(data: data, encoding: .utf8),
+           let valid = cleanedSSID(decoded) {
+            return valid
+        }
+
+        return nil
+    }
+
+    private static func fetchIpconfigSummarySSID(interface: String) -> String? {
+        let pipe = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/ipconfig")
+        process.arguments = ["getsummary", interface]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            if let output = String(data: data, encoding: .utf8) {
+                for line in output.components(separatedBy: .newlines) {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.hasPrefix("BSSID"),
+                          let colonIdx = trimmed.firstIndex(of: ":") else { continue }
+                    let key = trimmed[..<colonIdx].trimmingCharacters(in: .whitespaces)
+                    if key == "SSID" {
+                        let rawValue = String(trimmed[trimmed.index(after: colonIdx)...])
+                        if let valid = cleanedSSID(rawValue) {
+                            return valid
+                        }
+                    }
+                }
+            }
+        } catch { }
+        return nil
+    }
+
+    private static func fetchAirportNetworkSSID(interface: String) -> String? {
         let pipe = Pipe()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
@@ -127,14 +381,14 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
-            process.waitUntilExit()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             if let output = String(data: data, encoding: .utf8) {
-                let prefix = "Current Wi-Fi Network: "
+                let prefix = "Current Wi-Fi Network:"
                 if let range = output.range(of: prefix) {
-                    let name = output[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !name.isEmpty && !name.lowercased().contains("error") && !name.lowercased().contains("not associated") {
-                        return name
+                    let rawName = String(output[range.upperBound...])
+                    if let valid = cleanedSSID(rawName) {
+                        return valid
                     }
                 }
             }
@@ -142,93 +396,60 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
         return nil
     }
 
-    private func fetchDHCPCorrelatedSSID(interface: String) -> String? {
-        // 1. Get domain_name from ipconfig getpacket
-        let pipe = Pipe()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/ipconfig")
-        process.arguments = ["getpacket", interface]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        var domainCandidate: String? = nil
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                for line in output.components(separatedBy: .newlines) {
-                    if line.contains("domain_name") {
-                        if let colonIdx = line.range(of: ":") {
-                            let rawDomain = line[colonIdx.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                            let clean = rawDomain.replacingOccurrences(of: ".local", with: "")
-                                .replacingOccurrences(of: ".lan", with: "")
-                                .replacingOccurrences(of: ".home", with: "")
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !clean.isEmpty && !clean.contains("{") {
-                                domainCandidate = clean
-                            }
+    // MARK: - On-Demand Refresh & Resilient Retries
+
+    func refreshSSIDIfNeeded(emitEventIfChanged: Bool = false) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let resolved = self.resolveCurrentSSID()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if !resolved.isEmpty {
+                    let changed = (self.wifiSSID != resolved)
+                    if changed {
+                        self.wifiSSID = resolved
+                        Task { @MainActor in
+                            HotspotManager.shared.refreshHotspotState()
+                        }
+                        if emitEventIfChanged && self.isConnectedToWifi {
+                            self.event = .wifiConnected(resolved)
                         }
                     }
+                } else if self.isConnectedToWifi && self.wifiSSID.isEmpty {
+                    self.scheduleSSIDResolutionRetries()
                 }
-            }
-        } catch { }
-
-        // 2. Fetch preferred networks list for this interface
-        let prefPipe = Pipe()
-        let prefProcess = Process()
-        prefProcess.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        prefProcess.arguments = ["-listpreferredwirelessnetworks", interface]
-        prefProcess.standardOutput = prefPipe
-        prefProcess.standardError = FileHandle.nullDevice
-        var preferredNetworks: [String] = []
-        do {
-            try prefProcess.run()
-            prefProcess.waitUntilExit()
-            let data = prefPipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                for line in output.components(separatedBy: .newlines) {
-                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty && !trimmed.hasPrefix("Preferred networks") {
-                        preferredNetworks.append(trimmed)
-                    }
-                }
-            }
-        } catch { }
-
-        // 3. Correlate domainCandidate with preferredNetworks
-        if let domain = domainCandidate, !domain.isEmpty {
-            let normDomain = domain.lowercased().filter { $0.isLetter || $0.isNumber }
-            for net in preferredNetworks {
-                let normNet = net.lowercased().filter { $0.isLetter || $0.isNumber }
-                if normNet == normDomain || normNet.contains(normDomain) || normDomain.contains(normNet) {
-                    return net
-                }
-            }
-            if domain.count >= 2 {
-                return domain
             }
         }
-
-        // 4. Fallback to top preferred network on this interface
-        if let topPreferred = preferredNetworks.first, !topPreferred.isEmpty {
-            return topPreferred
-        }
-
-        return nil
     }
 
-    private func scheduleSSIDResolutionRetries() {
-        let retryDelays: [TimeInterval] = [0.15, 0.4, 0.8, 1.5]
-        for delay in retryDelays {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+    private func scheduleSSIDResolutionRetries(attemptIndex: Int = 0) {
+        let retryDelays: [TimeInterval] = [0.15, 0.4, 0.8, 1.5, 3.0, 5.0]
+        guard attemptIndex < retryDelays.count else { return }
+
+        if attemptIndex == 0 {
+            ssidRetryWorkItem?.cancel()
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let resolved = self.resolveCurrentSSID()
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.isConnectedToWifi else { return }
-                let resolved = self.resolveCurrentSSID()
-                if !resolved.isEmpty && (self.wifiSSID.isEmpty || self.wifiSSID != resolved) {
-                    self.wifiSSID = resolved
-                    self.event = .wifiConnected(resolved)
+                if !resolved.isEmpty {
+                    if self.wifiSSID != resolved {
+                        self.wifiSSID = resolved
+                        Task { @MainActor in
+                            HotspotManager.shared.refreshHotspotState()
+                        }
+                        self.event = .wifiConnected(resolved)
+                    }
+                } else if self.wifiSSID.isEmpty {
+                    self.scheduleSSIDResolutionRetries(attemptIndex: attemptIndex + 1)
                 }
             }
         }
+        ssidRetryWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + retryDelays[attemptIndex], execute: workItem)
     }
 
     // MARK: - Monitoring
@@ -268,25 +489,41 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
                 let internetRestored = !self.wasInternetConnected && internetNow
                 let wifiChanged      = (wifiNow != self.isConnectedToWifi)
                 let vpnChanged       = (vpnNow != self.isVPNActive)
+                let previousSSID     = self.wifiSSID
 
-                self.hasInternetConnection = internetNow
-                self.wasInternetConnected  = internetNow
-                self.isConnectedToWifi     = wifiNow
-                self.wifiSSID              = ssid
-                self.isVPNActive           = vpnNow
+                if self.hasInternetConnection != internetNow {
+                    self.hasInternetConnection = internetNow
+                }
+                self.wasInternetConnected = internetNow
+                if self.isConnectedToWifi != wifiNow {
+                    self.isConnectedToWifi = wifiNow
+                }
+
+                if wifiNow {
+                    if !ssid.isEmpty && self.wifiSSID != ssid {
+                        self.wifiSSID = ssid
+                    }
+                } else {
+                    self.ssidRetryWorkItem?.cancel()
+                    self.ssidRetryWorkItem = nil
+                    if !self.wifiSSID.isEmpty {
+                        self.wifiSSID = ""
+                    }
+                }
+
+                if self.isVPNActive != vpnNow {
+                    self.isVPNActive = vpnNow
+                }
 
                 if internetLost {
                     self.event = .noInternet
                 } else if internetRestored {
                     self.event = .internetRestored
                     if wifiNow {
-                        let finalSSID = ssid.isEmpty ? self.resolveCurrentSSID() : ssid
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self else { return }
-                            self.event = .wifiConnected(finalSSID)
-                            if finalSSID.isEmpty {
-                                self.scheduleSSIDResolutionRetries()
-                            }
+                        let resolvedForEvent = !ssid.isEmpty ? ssid : self.wifiSSID
+                        self.event = .wifiConnected(resolvedForEvent)
+                        if resolvedForEvent.isEmpty {
+                            self.scheduleSSIDResolutionRetries()
                         }
                     }
                 } else if vpnChanged {
@@ -301,13 +538,19 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
                     }
                 } else if wifiChanged {
                     if wifiNow {
-                        let finalSSID = ssid.isEmpty ? self.resolveCurrentSSID() : ssid
-                        self.event = .wifiConnected(finalSSID)
-                        if finalSSID.isEmpty {
+                        let resolvedForEvent = !ssid.isEmpty ? ssid : self.wifiSSID
+                        self.event = .wifiConnected(resolvedForEvent)
+                        if resolvedForEvent.isEmpty {
                             self.scheduleSSIDResolutionRetries()
                         }
                     } else {
                         self.event = .wifiDisconnected
+                    }
+                } else if wifiNow {
+                    if !ssid.isEmpty && ssid != previousSSID {
+                        self.event = .wifiConnected(ssid)
+                    } else if ssid.isEmpty && self.wifiSSID.isEmpty {
+                        self.scheduleSSIDResolutionRetries()
                     }
                 }
             }
