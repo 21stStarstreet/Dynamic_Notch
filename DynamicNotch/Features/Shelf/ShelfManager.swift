@@ -21,13 +21,24 @@ final class ShelfManager: ObservableObject {
     @Published var isDragApproaching: Bool = false
     @Published var isDropZoneTargeted: Bool = false
 
+    private let maxItems: Int = 20
+    private let metadataQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.shelf.metadata", qos: .userInitiated)
+
     private init() {}
 
     // MARK: - Ingestion & Item Management
 
-    /// Ingests a list of file URLs dropped into the shelf, generating QuickLook thumbnails asynchronously.
+    /// Ingests a list of file URLs dropped into the shelf, resolving metadata and QuickLook thumbnails asynchronously.
     func add(urls: [URL]) {
         guard !urls.isEmpty else { return }
+
+        var existingPaths = Set(items.map(\.url.path))
+        var uniqueURLs: [URL] = []
+        uniqueURLs.reserveCapacity(urls.count)
+        for url in urls where existingPaths.insert(url.path).inserted {
+            uniqueURLs.append(url)
+        }
+        guard !uniqueURLs.isEmpty else { return }
 
         // Trigger Apple tactile feedback on successful drop reception
         NSHapticFeedbackManager.defaultPerformer.perform(
@@ -35,28 +46,36 @@ final class ShelfManager: ObservableObject {
             performanceTime: .now
         )
 
-        for url in urls {
-            // Avoid duplicate additions of the identical file path
-            if items.contains(where: { $0.url.path == url.path }) {
-                continue
+        metadataQueue.async { [weak self] in
+            let prepared: [ShelfItem] = uniqueURLs.map { url in
+                let meta = Self.resolveFileMetadata(for: url)
+                return ShelfItem(
+                    url: url,
+                    name: url.lastPathComponent,
+                    fileSizeString: meta.sizeString,
+                    isDirectory: meta.isDirectory,
+                    thumbnail: nil
+                )
             }
 
-            let name = url.lastPathComponent
-            let sizeString = formattedFileSize(for: url)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let currentPaths = Set(self.items.map(\.url.path))
+                let freshItems = prepared.filter { !currentPaths.contains($0.url.path) }
+                guard !freshItems.isEmpty else { return }
 
-            let placeholderItem = ShelfItem(
-                url: url,
-                name: name,
-                fileSizeString: sizeString,
-                thumbnail: nil
-            )
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    self.items.insert(contentsOf: freshItems.reversed(), at: 0)
+                    if self.items.count > self.maxItems {
+                        self.items = Array(self.items.prefix(self.maxItems))
+                    }
+                }
 
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                items.insert(placeholderItem, at: 0)
+                let retainedIDs = Set(self.items.map(\.id))
+                for item in freshItems where retainedIDs.contains(item.id) {
+                    self.generateThumbnail(for: item.url, itemId: item.id)
+                }
             }
-
-            // Generate high-resolution retina thumbnail in background
-            generateThumbnail(for: url, itemId: placeholderItem.id)
         }
     }
 
@@ -119,6 +138,7 @@ final class ShelfManager: ObservableObject {
                             url: old.url,
                             name: old.name,
                             fileSizeString: old.fileSizeString,
+                            isDirectory: old.isDirectory,
                             thumbnail: nsImage,
                             creationDate: old.creationDate
                         )
@@ -130,16 +150,16 @@ final class ShelfManager: ObservableObject {
 
     // MARK: - Helpers
 
-    private func formattedFileSize(for url: URL) -> String {
+    private nonisolated static func resolveFileMetadata(for url: URL) -> (sizeString: String, isDirectory: Bool) {
         do {
             let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
             if resourceValues.isDirectory == true {
-                return "KLASÖR"
+                return ("KLASÖR", true)
             }
             if let size = resourceValues.fileSize {
-                return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+                return (ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file), false)
             }
         } catch {}
-        return ""
+        return ("", false)
     }
 }

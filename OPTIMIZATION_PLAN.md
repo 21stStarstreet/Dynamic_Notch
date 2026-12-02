@@ -52,7 +52,7 @@ Yapılan statik kod ve yaşam döngüsü denetimi sonucunda tespit edilen ana da
 
 Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması (data race) risklerini ve arka plandaki en büyük enerji/CPU sızıntılarını ortadan kaldırmayı hedefler.
 
-### - [ ] `F1.1` `ScreenRecordingObserver` Pipe Deadlock ve `lsof` Thread Havuzu Tüketimi
+### - [x] `F1.1` `ScreenRecordingObserver` Pipe Deadlock ve `lsof` Thread Havuzu Tüketimi
 
 - **Önem Derecesi & Kategori:** Kritik · Deadlock / CPU / Enerji
 - **İlgili Dosyalar & Satırlar:**
@@ -72,7 +72,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.2` `HotspotManager` + `NetworkObserver` Subprocess Fırtınası ve KVC Çökme Riski
+### - [x] `F1.2` `HotspotManager` + `NetworkObserver` Subprocess Fırtınası ve KVC Çökme Riski
 
 - **Önem Derecesi & Kategori:** Kritik · Pil / CPU / Çökme Riski (`SIGABRT`)
 - **İlgili Dosyalar & Satırlar:**
@@ -94,7 +94,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.3` `ClockTimerMonitor` 7/24 `log stream` Süreci, Kırık `deinit` (UAF) ve `ClockTimerController` Main-Thread AX Taraması
+### - [x] `F1.3` `ClockTimerMonitor` 7/24 `log stream` Süreci, Kırık `deinit` (UAF) ve `ClockTimerController` Main-Thread AX Taraması
 
 - **Önem Derecesi & Kategori:** Kritik · Enerji / Yetim Süreç / Use-After-Free Çökme Riski
 - **İlgili Dosyalar & Satırlar:**
@@ -118,7 +118,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.4` `BluetoothObserver` 3.000–6.000+ Kernel `IOService` Taraması ve Token Sızıntısı
+### - [x] `F1.4` `BluetoothObserver` 3.000–6.000+ Kernel `IOService` Taraması ve Token Sızıntısı
 
 - **Önem Derecesi & Kategori:** Kritik · CPU / Çökme & Bellek Sızıntısı
 - **İlgili Dosyalar & Satırlar:**
@@ -141,7 +141,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.5` `BrightnessObserver` ve `KeyboardBrightnessObserver` 20 Hz `.userInteractive` Polling & Data Race
+### - [x] `F1.5` `BrightnessObserver` ve `KeyboardBrightnessObserver` 20 Hz `.userInteractive` Polling & Data Race
 
 - **Önem Derecesi & Kategori:** Kritik · Pil / Enerji / Data Race
 - **İlgili Dosyalar & Satırlar:**
@@ -160,7 +160,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.6` `MediaObserver`, `NowPlayingViewModel`, `LyricsService` ve `MediaFavoritesManager` Optimizasyonu
+### - [x] `F1.6` `MediaObserver`, `NowPlayingViewModel`, `LyricsService` ve `MediaFavoritesManager` Optimizasyonu
 
 - **Önem Derecesi & Kategori:** Kritik · Pil / CPU / Data Race / Bellek
 - **İlgili Dosyalar & Satırlar:**
@@ -186,7 +186,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.7` `DownloadObserver` `Dictionary` Data Race ve 0,5 sn'lik 50 ms SQLite Kilit Fırtınası
+### - [x] `F1.7` `DownloadObserver` `Dictionary` Data Race ve 0,5 sn'lik 50 ms SQLite Kilit Fırtınası
 
 - **Önem Derecesi & Kategori:** Yüksek–Kritik · Data Race (`EXC_BAD_ACCESS`) / Disk & SQLite Stalls
 - **İlgili Dosyalar & Satırlar:**
@@ -205,7 +205,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.8` `VisionOCRService` Çökme Riski, Merkezi Seri `NSAppleScript` Yürütücüsü ve `SpotifyAPIService` Güvenliği
+### - [x] `F1.8` `VisionOCRService` Çökme Riski, Merkezi Seri `NSAppleScript` Yürütücüsü ve `SpotifyAPIService` Güvenliği
 
 - **Önem Derecesi & Kategori:** Kritik · Çökme Riski / Thread-Safety / Güvenlik
 - **İlgili Dosyalar & Satırlar:**
@@ -229,7 +229,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.9` `CalendarManager`, `ExternalDriveManager`, `FocusObserver`, `LockScreenObserver`, `AudioDeviceManager`, `VolumeObserver` ve `BatteryObserver`
+### - [x] `F1.9` `CalendarManager`, `ExternalDriveManager`, `FocusObserver`, `LockScreenObserver`, `AudioDeviceManager`, `VolumeObserver` ve `BatteryObserver`
 
 - **Önem Derecesi & Kategori:** Orta–Yüksek · Main-Thread Stalls / Concurrency / Gereksiz Polling
 - **İlgili Dosyalar & Satırlar:**
@@ -259,7 +259,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 ---
 
-### - [ ] `F1.10` Kritik Çökme, ABI Güvenliği ve Mantık Hataları Toplu Düzeltmesi
+### - [x] `F1.10` Kritik Çökme, ABI Güvenliği ve Mantık Hataları Toplu Düzeltmesi
 
 - **Önem Derecesi & Kategori:** Yüksek–Kritik · ABI UB / Race / Mantık Hatası
 - **İlgili Dosyalar & Satırlar:**
@@ -294,7 +294,7 @@ Bu faz, uygulamanın rastgele çökme, kilitlenme (deadlock), bellek bozulması 
 
 Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken görünmeyen animasyonları durdurmayı, `@Published` invalidation fırtınalarını kesmeyi ve global fare/klavye olay izleme maliyetini minimuma indirmeyi hedefler.
 
-### - [ ] `F2.1` `NotchContainerView` Gizli Katmanların Unmount Edilmesi ve Tüm `TimelineView` Döngülerinin Gating'i
+### - [x] `F2.1` `NotchContainerView` Gizli Katmanların Unmount Edilmesi ve Tüm `TimelineView` Döngülerinin Gating'i
 
 - **Önem Derecesi & Kategori:** Kritik · SwiftUI / GPU / Enerji
 - **İlgili Dosyalar & Satırlar:**
@@ -324,7 +324,7 @@ Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken g
 
 ---
 
-### - [ ] `F2.2` `NotchViewModel` ve `ControlCenterManager` `@Published` Fırtınası ve 60–120 Hz Slider Optimizasyonu
+### - [x] `F2.2` `NotchViewModel` ve `ControlCenterManager` `@Published` Fırtınası ve 60–120 Hz Slider Optimizasyonu
 
 - **Önem Derecesi & Kategori:** Kritik · SwiftUI State / Etkileşim Akıcılığı
 - **İlgili Dosyalar & Satırlar:**
@@ -352,7 +352,7 @@ Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken g
 
 ---
 
-### - [ ] `F2.3` `NotchWindowController` Global `.mouseMoved` Sıcak Yolu, Çoklu Ekran ve `missionControlMonitorTimer`
+### - [x] `F2.3` `NotchWindowController` Global `.mouseMoved` Sıcak Yolu, Çoklu Ekran ve `missionControlMonitorTimer`
 
 - **Önem Derecesi & Kategori:** Kritik · Main-Thread Latency / Enerji / Çoklu Ekran
 - **İlgili Dosyalar & Satırlar:**
@@ -380,7 +380,7 @@ Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken g
 
 ---
 
-### - [ ] `F2.4` `ClipboardHotKeyManager` 13-Maskeli Global `NSEvent` Monitörünün Daraltılması
+### - [x] `F2.4` `ClipboardHotKeyManager` 13-Maskeli Global `NSEvent` Monitörünün Daraltılması
 
 - **Önem Derecesi & Kategori:** Kritik · Sistem Geneli Event IPC / Enerji
 - **İlgili Dosyalar & Satırlar:**
@@ -396,7 +396,7 @@ Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken g
 
 ---
 
-### - [ ] `F2.5` GPU / Metal Offscreen Render Pass ve Control Center Grid/Catalog Performansı
+### - [x] `F2.5` GPU / Metal Offscreen Render Pass ve Control Center Grid/Catalog Performansı
 
 - **Önem Derecesi & Kategori:** Yüksek · GPU / SwiftUI Diffing / Compile Time
 - **İlgili Dosyalar & Satırlar:**
@@ -423,7 +423,7 @@ Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken g
 
 ---
 
-### - [ ] `F2.6` Özellik Bazlı Main-Thread ve Etkileşim Darboğazları
+### - [x] `F2.6` Özellik Bazlı Main-Thread ve Etkileşim Darboğazları
 
 - **Önem Derecesi & Kategori:** Orta–Kritik · Main-Thread Stalls / Sızıntı / UI Hitches
 - **İlgili Dosyalar & Satırlar:**
@@ -462,7 +462,7 @@ Bu faz, çentik ve Control Center arayüzünde 120 FPS akıcılığı korurken g
 
 Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RAM ve VRAM ayak izini dramatik biçimde düşürmeyi, açılış süresini iyileştirmeyi ve `.app` paketini küçültmeyi kapsar.
 
-### - [ ] `F3.1` Merkezi Observer Yaşam Döngüsü (`start` / `stop` / `pause`)
+### - [x] `F3.1` Merkezi Observer Yaşam Döngüsü (`start` / `stop` / `pause`)
 
 - **Önem Derecesi & Kategori:** Yüksek · Enerji / Mimari Kontrol
 - **İlgili Dosyalar & Satırlar:**
@@ -481,7 +481,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F3.2` Aşamalı (Staged) Açılış ve Temiz Kapanış
+### - [x] `F3.2` Aşamalı (Staged) Açılış ve Temiz Kapanış
 
 - **Önem Derecesi & Kategori:** Orta–Yüksek · Launch Latency / Shutdown Hygiene
 - **İlgili Dosyalar & Satırlar:**
@@ -505,7 +505,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F3.3` Birleşik `NSPasteboard` Yöneticisi ve Düşük RAM Görsel Mimarisi
+### - [x] `F3.3` Birleşik `NSPasteboard` Yöneticisi ve Düşük RAM Görsel Mimarisi
 
 - **Önem Derecesi & Kategori:** Yüksek · RAM (150–400+ MB Tasarruf) / Disk & Thread Safety
 - **İlgili Dosyalar & Satırlar:**
@@ -528,7 +528,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F3.4` Pencere VRAM, Video, Observer ve Temp Dosya Sızıntılarının Kapatılması
+### - [x] `F3.4` Pencere VRAM, Video, Observer ve Temp Dosya Sızıntılarının Kapatılması
 
 - **Önem Derecesi & Kategori:** Yüksek · VRAM / Bellek / FD / Disk Sızıntısı
 - **İlgili Dosyalar & Satırlar:**
@@ -556,7 +556,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F3.5` Uygulama Paketi (`.app`) ve Medya Boyutu Küçültme
+### - [x] `F3.5` Uygulama Paketi (`.app`) ve Medya Boyutu Küçültme
 
 - **Önem Derecesi & Kategori:** Orta–Yüksek · Paket Boyutu (~%40–50 Küçülme)
 - **İlgili Dosyalar & Satırlar:**
@@ -577,7 +577,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F3.6` Release Build Ayarları, Logging ve `project.yml` Senkronizasyonu
+### - [x] `F3.6` Release Build Ayarları, Logging ve `project.yml` Senkronizasyonu
 
 - **Önem Derecesi & Kategori:** Orta · Binary Boyutu / Güvenlik / Build Hijyeni
 - **İlgili Dosyalar & Satırlar:**
@@ -601,7 +601,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 İlk 3 fazdaki tüm performans ve kararlılık düzeltmeleri oturduktan sonra kod tabanını sürdürülebilir, hızlı derlenen ve test edilebilir bir yapıya kavuşturmak için uygulanacaktır.
 
-### - [ ] `F4.1` Merkezi `GlobalHotKeyCenter` (10 Carbon HotKey Manager Tekilleştirmesi)
+### - [x] `F4.1` Merkezi `GlobalHotKeyCenter` (10 Carbon HotKey Manager Tekilleştirmesi)
 
 - **Önem Derecesi & Kategori:** Orta · Mimari / Kod Tekrarı (~1.313 Satır) / Dispatch Verimliliği
 - **İlgili Dosyalar & Satırlar:**
@@ -618,7 +618,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F4.2` ~2.200+ Satır Ölü / Kullanılmayan Kod Temizliği
+### - [x] `F4.2` ~2.200+ Satır Ölü / Kullanılmayan Kod Temizliği
 
 - **Önem Derecesi & Kategori:** Orta · Bakım Kolaylığı / Derleme Hızı
 - **İlgili Dosyalar & Satırlar:**
@@ -638,7 +638,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F4.3` Core God-Object Ayrıştırması (`NotchViewModel`, `NotchWindowController`, `NotchContainer`, `NotchSizeCalculator`)
+### - [x] `F4.3` Core God-Object Ayrıştırması (`NotchViewModel`, `NotchWindowController`, `NotchContainer`, `NotchSizeCalculator`)
 
 - **Önem Derecesi & Kategori:** Orta · Mimari / Compile-Time & Test Edilebilirlik
 - **İlgili Dosyalar & Satırlar:**
@@ -659,7 +659,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F4.4` Control Center (12.588 Satır) Modülerleştirme
+### - [x] `F4.4` Control Center (12.588 Satır) Modülerleştirme
 
 - **Önem Derecesi & Kategori:** Orta · Mimari / Swift Tip Denetleyici Hızı / Kod Tekrarı
 - **İlgili Dosyalar & Satırlar:**
@@ -681,7 +681,7 @@ Bu faz, kullanılmayan özelliklerin sıfır kaynak tüketmesini sağlamayı, RA
 
 ---
 
-### - [ ] `F4.5` `NotchContentRouter.swift` (2.769 Satır), `MediaObserver.swift` (2.265 Satır) ve Composer Tekrarları
+### - [x] `F4.5` `NotchContentRouter.swift` (2.769 Satır), `MediaObserver.swift` (2.265 Satır) ve Composer Tekrarları
 
 - **Önem Derecesi & Kategori:** Orta · Mimari / Kod Tekrarı
 - **İlgili Dosyalar & Satırlar:**

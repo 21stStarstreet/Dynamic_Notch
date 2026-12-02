@@ -14,6 +14,7 @@ import AppKit
 import Combine
 import CryptoKit
 import AuthenticationServices
+import Security
 
 @MainActor
 final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
@@ -53,14 +54,22 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
 
     // MARK: - Private Properties
 
+    private static let trackIDRegex = try? NSRegularExpression(pattern: #"[0-9A-Za-z]{22}"#)
+    private static let keychainService = "com.nutreon.dynamicnotch.spotify"
+    private static let keychainAccessTokenAccount = "access_token"
+    private static let keychainRefreshTokenAccount = "refresh_token"
+    private static let maxLikedCacheCount = 500
+
     private var accessToken: String?
     private var refreshToken: String?
     private var tokenExpiry: Date?
     private var currentCodeVerifier: String?
     private var lastProcessedCode: String?
     private var likedTracksCache: [String: Bool] = [:]
+    private var likedCacheOrder: [String] = []
     private var inFlightCheckIDs: Set<String> = []
     private var webAuthSession: ASWebAuthenticationSession?
+    private var activeRefreshTask: Task<Bool, Never>? = nil
 
     @Published var rateLimitResetDate: Date? = nil
     private var lastCheckedTrackKey: String = ""
@@ -69,9 +78,9 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
     private let tokenEndpoint = URL(string: "https://accounts.spotify.com/api/token")!
     private let authorizeEndpoint = URL(string: "https://accounts.spotify.com/authorize")!
 
-    private func logDebug(_ message: String) {
+    private func logDebug(_ message: @autoclosure () -> String) {
         #if DEBUG
-        NSLog("[DynamicNotch Spotify] %@", message)
+        NSLog("[DynamicNotch Spotify] %@", message())
         #endif
     }
 
@@ -86,6 +95,73 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
     }
 
+    // MARK: - Keychain & Bounded Cache Helpers
+
+    private func saveKeychainToken(_ value: String, account: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            return addStatus == errSecSuccess
+        }
+        return false
+    }
+
+    private func readKeychainToken(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let token = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return token
+    }
+
+    private func deleteKeychainToken(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private func setCachedLiked(_ isLiked: Bool, for cleanID: String) {
+        if likedTracksCache[cleanID] == nil {
+            likedCacheOrder.append(cleanID)
+        }
+        likedTracksCache[cleanID] = isLiked
+        while likedTracksCache.count > Self.maxLikedCacheCount, !likedCacheOrder.isEmpty {
+            let oldestID = likedCacheOrder.removeFirst()
+            likedTracksCache.removeValue(forKey: oldestID)
+        }
+    }
+
     // MARK: - Session Storage & Restoration
 
     private func loadStoredSession() {
@@ -93,6 +169,8 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         let lastID = UserDefaults.standard.string(forKey: "spotify_last_client_id")
         if lastID != currentID {
             // Client ID changed: clear old tokens so fresh authorization takes place with new app credentials
+            deleteKeychainToken(account: Self.keychainAccessTokenAccount)
+            deleteKeychainToken(account: Self.keychainRefreshTokenAccount)
             UserDefaults.standard.removeObject(forKey: "spotify_access_token")
             UserDefaults.standard.removeObject(forKey: "spotify_refresh_token")
             UserDefaults.standard.removeObject(forKey: "spotify_token_expiry")
@@ -101,8 +179,40 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             self.rateLimitResetDate = nil
         }
 
-        self.accessToken = UserDefaults.standard.string(forKey: "spotify_access_token")
-        self.refreshToken = UserDefaults.standard.string(forKey: "spotify_refresh_token")
+        let legacyAccess = UserDefaults.standard.string(forKey: "spotify_access_token")
+        if let keychainAccess = readKeychainToken(account: Self.keychainAccessTokenAccount) {
+            self.accessToken = keychainAccess
+            if legacyAccess != nil {
+                UserDefaults.standard.removeObject(forKey: "spotify_access_token")
+            }
+        } else if let legacyAccess {
+            self.accessToken = legacyAccess
+            if saveKeychainToken(legacyAccess, account: Self.keychainAccessTokenAccount) {
+                UserDefaults.standard.removeObject(forKey: "spotify_access_token")
+            } else {
+                logDebug("Failed to migrate access token to Keychain")
+            }
+        } else {
+            self.accessToken = nil
+        }
+
+        let legacyRefresh = UserDefaults.standard.string(forKey: "spotify_refresh_token")
+        if let keychainRefresh = readKeychainToken(account: Self.keychainRefreshTokenAccount) {
+            self.refreshToken = keychainRefresh
+            if legacyRefresh != nil {
+                UserDefaults.standard.removeObject(forKey: "spotify_refresh_token")
+            }
+        } else if let legacyRefresh {
+            self.refreshToken = legacyRefresh
+            if saveKeychainToken(legacyRefresh, account: Self.keychainRefreshTokenAccount) {
+                UserDefaults.standard.removeObject(forKey: "spotify_refresh_token")
+            } else {
+                logDebug("Failed to migrate refresh token to Keychain")
+            }
+        } else {
+            self.refreshToken = nil
+        }
+
         self.tokenExpiry = UserDefaults.standard.object(forKey: "spotify_token_expiry") as? Date
         self.userDisplayName = UserDefaults.standard.string(forKey: "spotify_user_display_name")
         self.userProduct = UserDefaults.standard.string(forKey: "spotify_user_product")
@@ -120,7 +230,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         // Seed likedTracksCache with all known Spotify track IDs from persistent local store
         let localIDs = MediaFavoritesManager.shared.allLikedTrackIDs()
         for id in localIDs {
-            self.likedTracksCache[id] = true
+            setCachedLiked(true, for: id)
         }
 
         if self.refreshToken != nil {
@@ -139,13 +249,22 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
 
     private func saveTokens(access: String, refresh: String?, expiresIn: Int) {
         self.accessToken = access
+        if saveKeychainToken(access, account: Self.keychainAccessTokenAccount) {
+            UserDefaults.standard.removeObject(forKey: "spotify_access_token")
+        } else {
+            logDebug("Failed to persist access token in Keychain")
+        }
+
         if let refresh, !refresh.isEmpty {
             self.refreshToken = refresh
-            UserDefaults.standard.set(refresh, forKey: "spotify_refresh_token")
+            if saveKeychainToken(refresh, account: Self.keychainRefreshTokenAccount) {
+                UserDefaults.standard.removeObject(forKey: "spotify_refresh_token")
+            } else {
+                logDebug("Failed to persist refresh token in Keychain")
+            }
         }
         self.tokenExpiry = Date().addingTimeInterval(TimeInterval(expiresIn))
 
-        UserDefaults.standard.set(access, forKey: "spotify_access_token")
         UserDefaults.standard.set(self.tokenExpiry, forKey: "spotify_token_expiry")
         UserDefaults.standard.set(clientID, forKey: "spotify_last_client_id")
         self.isConnected = true
@@ -159,6 +278,10 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         self.userProduct = nil
         self.isConnected = false
         self.likedTracksCache.removeAll()
+        self.likedCacheOrder.removeAll()
+
+        deleteKeychainToken(account: Self.keychainAccessTokenAccount)
+        deleteKeychainToken(account: Self.keychainRefreshTokenAccount)
 
         UserDefaults.standard.removeObject(forKey: "spotify_access_token")
         UserDefaults.standard.removeObject(forKey: "spotify_refresh_token")
@@ -193,7 +316,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         guard let authURL = components.url else { return }
 
         statusMessage = "Spotify yetkilendirme penceresi açılıyor..."
-        NSLog("[DynamicNotch Spotify] Starting PKCE auth session: %@", authURL.absoluteString)
+        logDebug("Starting PKCE auth session: \(authURL.absoluteString)")
 
         // 1. Try Apple's native ASWebAuthenticationSession
         let session = ASWebAuthenticationSession(
@@ -201,10 +324,11 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             callbackURLScheme: "dynamicnotch"
         ) { [weak self] callbackURL, error in
             Task { @MainActor in
+                self?.webAuthSession = nil
                 if let callbackURL {
                     self?.handleCallbackURL(callbackURL)
                 } else if let error = error as? ASWebAuthenticationSessionError, error.code != .canceledLogin {
-                    NSLog("[DynamicNotch Spotify] ASWebAuthenticationSession error: %@; opening in browser fallback", error.localizedDescription)
+                    self?.logDebug("ASWebAuthenticationSession error: \(error.localizedDescription); opening in browser fallback")
                     NSWorkspace.shared.open(authURL)
                 }
             }
@@ -215,7 +339,8 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
 
         let started = session.start()
         if !started {
-            NSLog("[DynamicNotch Spotify] ASWebAuthenticationSession start failed; falling back to default browser")
+            self.webAuthSession = nil
+            logDebug("ASWebAuthenticationSession start failed; falling back to default browser")
             NSWorkspace.shared.open(authURL)
         }
     }
@@ -243,14 +368,14 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
     }
 
     func handleCallbackURL(_ url: URL) {
-        NSLog("[DynamicNotch Spotify] Received callback URL: %@", url.absoluteString)
+        logDebug("Received callback URL: \(url.absoluteString)")
         guard url.scheme == "dynamicnotch" else { return }
 
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
 
         if let error = components.queryItems?.first(where: { $0.name == "error" })?.value {
             statusMessage = "Spotify bağlantısı iptal edildi: \(error)"
-            NSLog("[DynamicNotch Spotify] Callback error: %@", error)
+            logDebug("Callback error: \(error)")
             return
         }
 
@@ -266,7 +391,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         }
 
         guard let validCode = code, !validCode.isEmpty else {
-            NSLog("[DynamicNotch Spotify] No code parameter found in callback URL")
+            logDebug("No code parameter found in callback URL")
             return
         }
 
@@ -351,7 +476,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
                 UserDefaults.standard.removeObject(forKey: "spotify_pkce_verifier")
                 self.currentCodeVerifier = nil
                 statusMessage = "Spotify başarıyla bağlandı!"
-                NSLog("[DynamicNotch Spotify] Token exchange succeeded! isConnected: true")
+                logDebug("Token exchange succeeded! isConnected: true")
 
                 // Play tactile haptic celebration
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
@@ -368,11 +493,11 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             } else {
                 let errString = String(data: data, encoding: .utf8) ?? "Bilinmeyen hata"
                 statusMessage = "Giriş başarısız: HTTP \(http.statusCode)"
-                NSLog("[DynamicNotch Spotify] Token exchange failed (%d): %@", http.statusCode, errString)
+                logDebug("Token exchange failed (\(http.statusCode)): \(errString)")
             }
         } catch {
             statusMessage = "Bağlantı hatası: \(error.localizedDescription)"
-            NSLog("[DynamicNotch Spotify] Token exchange error: %@", error.localizedDescription)
+            logDebug("Token exchange error: \(error.localizedDescription)")
         }
     }
 
@@ -384,6 +509,20 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             return true
         }
 
+        if let existingTask = activeRefreshTask {
+            return await existingTask.value
+        }
+
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            return await self.performTokenRefreshRequest(refreshToken: refreshToken)
+        }
+        activeRefreshTask = task
+        defer { activeRefreshTask = nil }
+        return await task.value
+    }
+
+    private func performTokenRefreshRequest(refreshToken: String) async -> Bool {
         var request = URLRequest(url: tokenEndpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -409,20 +548,20 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
                 return true
             } else {
                 let errString = String(data: data, encoding: .utf8) ?? ""
-                NSLog("[DynamicNotch Spotify] Token refresh failed (HTTP %d): %@", http.statusCode, errString)
+                logDebug("Token refresh failed (HTTP \(http.statusCode)): \(errString)")
 
                 // ONLY disconnect if Spotify explicitly revokes the grant
                 if http.statusCode == 400 || http.statusCode == 401 {
                     if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let error = json["error"] as? String, error == "invalid_grant" {
-                        NSLog("[DynamicNotch Spotify] Refresh token revoked by Spotify (invalid_grant); disconnecting.")
+                        logDebug("Refresh token revoked by Spotify (invalid_grant); disconnecting.")
                         disconnect()
                     }
                 }
                 return false
             }
         } catch {
-            NSLog("[DynamicNotch Spotify] Token refresh network error: %@", error.localizedDescription)
+            logDebug("Token refresh network error: \(error.localizedDescription)")
             return false
         }
     }
@@ -461,12 +600,12 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
                 let seconds = min(rawSeconds, 180.0)
                 rateLimitResetDate = Date().addingTimeInterval(seconds)
                 UserDefaults.standard.set(rateLimitResetDate, forKey: "spotify_rate_limit_reset")
-                NSLog("[DynamicNotch Spotify] 429 Too Many Requests. Backing off for %.0f seconds until %@", seconds, rateLimitResetDate?.description ?? "")
+                logDebug("429 Too Many Requests. Backing off for \(Int(seconds)) seconds until \(rateLimitResetDate?.description ?? "")")
             }
 
             // If 401 Unauthorized, token might have expired. Force refresh once and retry!
             if http.statusCode == 401 {
-                NSLog("[DynamicNotch Spotify] Request got 401. Forcing token refresh and retrying once...")
+                logDebug("Request got 401. Forcing token refresh and retrying once...")
                 let refreshed = await refreshAccessTokenIfNeeded(force: true)
                 if refreshed, let newToken = accessToken {
                     var retryRequest = URLRequest(url: url)
@@ -492,7 +631,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
 
             return (data, http)
         } catch {
-            NSLog("[DynamicNotch Spotify] Network request error for %@: %@", url.absoluteString, error.localizedDescription)
+            logDebug("Network request error for \(url.absoluteString): \(error.localizedDescription)")
             return (nil, nil)
         }
     }
@@ -510,17 +649,16 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             self.userProduct = profile.product
             UserDefaults.standard.set(self.userDisplayName, forKey: "spotify_user_display_name")
             UserDefaults.standard.set(self.userProduct, forKey: "spotify_user_product")
-            NSLog("[DynamicNotch Spotify] Authenticated as %@ (tier: %@)", profile.display_name ?? profile.id, profile.product ?? "free")
+            logDebug("Authenticated as \(profile.display_name ?? profile.id) (tier: \(profile.product ?? "free"))")
         } catch {
-            NSLog("[DynamicNotch Spotify] fetchUserProfile decode error: %@", error.localizedDescription)
+            logDebug("fetchUserProfile decode error: \(error.localizedDescription)")
         }
     }
 
     // MARK: - Track ID Resolution
 
     func cleanTrackID(from uriOrID: String) -> String {
-        let pattern = #"[0-9A-Za-z]{22}"#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
+        if let regex = Self.trackIDRegex {
             let range = NSRange(uriOrID.startIndex..<uriOrID.endIndex, in: uriOrID)
             if let match = regex.firstMatch(in: uriOrID, options: [], range: range),
                let swiftRange = Range(match.range, in: uriOrID) {
@@ -543,17 +681,15 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             }
         }
 
-        // 2. Query Spotify desktop app directly via AppleScript (instant local resolution)
+        // 2. Query Spotify desktop app directly via serialized AppleScriptExecutor (off MainActor)
         if isSpotifyRunning {
             let script = "tell application id \"com.spotify.client\" to if player state is playing or player state is paused then return id of current track"
-            var error: NSDictionary?
-            if let appleScript = NSAppleScript(source: script) {
-                let output = appleScript.executeAndReturnError(&error).stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !output.isEmpty {
-                    let clean = cleanTrackID(from: output)
-                    if clean.count == 22 {
-                        return clean
-                    }
+            let result = await AppleScriptExecutor.execute(script)
+            let output = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !output.isEmpty {
+                let clean = cleanTrackID(from: output)
+                if clean.count == 22 {
+                    return clean
                 }
             }
             // Spotify is running locally; do NOT waste Web API quota on search
@@ -701,7 +837,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
     }
 
     private func applyLikedState(isLiked: Bool, cleanID: String, track: NowPlayingInfo) {
-        likedTracksCache[cleanID] = isLiked
+        setCachedLiked(isLiked, for: cleanID)
 
         let localStatus = MediaFavoritesManager.shared.isFavorited(track: track)
         let effectiveLiked = isLiked || localStatus
@@ -721,7 +857,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         logDebug("checkIfLiked resolved '\(track.title)' (\(cleanID)) -> Spotify isLiked: \(isLiked), effective: \(effectiveLiked)")
     }
 
-    // MARK: - 2. Toggle Favorite via Spotify Web API & Desktop Native Keystroke
+    // MARK: - 2. Toggle Favorite via Spotify Web API & Desktop Native Keystroke Fallback
 
     func toggleFavorite(track: NowPlayingInfo) async {
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
@@ -744,7 +880,7 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         var trackWithID = track
         trackWithID.trackID = "spotify:track:\(cleanID)"
         trackWithID.isFavorited = shouldLike
-        likedTracksCache[cleanID] = shouldLike
+        setCachedLiked(shouldLike, for: cleanID)
         MediaFavoritesManager.shared.setFavorite(shouldLike, for: trackWithID)
 
         NotchViewModel.shared?.mediaObserver.updateCurrentTrackFavoriteState(
@@ -752,19 +888,20 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
             trackID: "spotify:track:\(cleanID)"
         )
 
-        // 2. Trigger native Spotify desktop shortcut Option + Shift + B for immediate local like/unlike
-        if isSpotifyRunning {
-            triggerNativeSpotifyLikeShortcut()
-        }
-
         guard isConnected else {
+            if isSpotifyRunning {
+                triggerNativeSpotifyLikeShortcut()
+            }
             NotchViewModel.shared?.handleIncoming(.accessibilityPermissionRequired)
             return
         }
 
-        // 3. Sync with Web API if available and not blocked by rate limit
+        // 2. Sync with Web API if not blocked by rate limit; fall back to desktop shortcut only if needed
         if let reset = rateLimitResetDate, Date() < reset {
-            logDebug("Spotify Web API in backoff. Action completed locally and via desktop shortcut.")
+            logDebug("Spotify Web API in backoff. Falling back to desktop shortcut.")
+            if isSpotifyRunning {
+                triggerNativeSpotifyLikeShortcut()
+            }
             return
         }
 
@@ -773,23 +910,24 @@ final class SpotifyAPIService: NSObject, ObservableObject, ASWebAuthenticationPr
         if success {
             logDebug("toggleFavorite SUCCESS on Spotify Web API for \(cleanID) (shouldLike: \(shouldLike))")
         } else {
-            logDebug("Spotify Web API call failed for \(cleanID). Retaining favorite locally in MediaFavoritesManager.")
+            logDebug("Spotify Web API call failed for \(cleanID). Falling back to desktop shortcut and retaining local favorite.")
+            if isSpotifyRunning {
+                triggerNativeSpotifyLikeShortcut()
+            }
         }
     }
 
     private func triggerNativeSpotifyLikeShortcut() {
-        DispatchQueue.global(qos: .userInteractive).async {
-            let script = """
-            tell application "System Events"
-                if exists (process "Spotify") then
-                    tell process "Spotify"
-                        keystroke "b" using {option down, shift down}
-                    end tell
-                end if
-            end tell
-            """
-            _ = NSAppleScript(source: script)?.executeAndReturnError(nil)
-        }
+        let script = """
+        tell application "System Events"
+            if exists (process "Spotify") then
+                tell process "Spotify"
+                    keystroke "b" using {option down, shift down}
+                end tell
+            end if
+        end tell
+        """
+        AppleScriptExecutor.executeAsync(script)
     }
 
     private func performToggleFavoriteAPI(cleanID: String, shouldLike: Bool) async -> Bool {

@@ -8,6 +8,7 @@
 
 import AppKit
 
+@MainActor
 struct NotchPositionCalculator {
 
     /// Width of each compact side wing (left and right of the physical notch).
@@ -32,10 +33,8 @@ struct NotchPositionCalculator {
         var id: String { rawValue }
     }
 
-    // MARK: - Thread-Safe In-Memory Cached Settings
-    // Eliminates high-frequency synchronous disk/IPC access to UserDefaults during 120 FPS animations.
-
-    private static let settingsLock = NSLock()
+    // MARK: - In-Memory Cached Settings (@MainActor Lock-Free)
+    // Eliminates synchronous UserDefaults/lock overhead during 120 FPS animations and hover tracking.
 
     private static var _cachedPresentationMode: PresentationMode = {
         let saved = UserDefaults.standard.string(forKey: "notchPresentationMode") ?? PresentationMode.automatic.rawValue
@@ -55,32 +54,16 @@ struct NotchPositionCalculator {
 
     private static var isObserverRegistered: Bool = false
 
-    /// Thread-safe accessor for the active presentation mode.
+    /// Main-actor cached accessor for the active presentation mode.
     static var currentPresentationMode: PresentationMode {
-        get {
-            settingsLock.lock()
-            defer { settingsLock.unlock() }
-            return _cachedPresentationMode
-        }
-        set {
-            settingsLock.lock()
-            _cachedPresentationMode = newValue
-            settingsLock.unlock()
-        }
+        get { _cachedPresentationMode }
+        set { _cachedPresentationMode = newValue }
     }
 
-    /// Thread-safe accessor for the floating island position setting.
+    /// Main-actor cached accessor for the floating island position setting.
     static var currentFloatingPosition: String {
-        get {
-            settingsLock.lock()
-            defer { settingsLock.unlock() }
-            return _cachedFloatingPosition
-        }
-        set {
-            settingsLock.lock()
-            _cachedFloatingPosition = newValue
-            settingsLock.unlock()
-        }
+        get { _cachedFloatingPosition }
+        set { _cachedFloatingPosition = newValue }
     }
 
     /// Refreshes cached settings directly from UserDefaults.
@@ -88,28 +71,23 @@ struct NotchPositionCalculator {
         let saved = UserDefaults.standard.string(forKey: "notchPresentationMode") ?? PresentationMode.automatic.rawValue
         let position = UserDefaults.standard.string(forKey: "floatingIslandPosition") ?? "belowMenuBar"
         let hasNotch = (NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) != nil) || ((NSScreen.main?.safeAreaInsets.top ?? 0) > 0)
-        settingsLock.lock()
         _cachedPresentationMode = PresentationMode(rawValue: saved) ?? .automatic
         _cachedFloatingPosition = position
         _hasHardwareNotch = hasNotch
-        settingsLock.unlock()
     }
 
     private static func ensureObserverRegistered() {
-        settingsLock.lock()
-        if isObserverRegistered {
-            settingsLock.unlock()
-            return
-        }
+        guard !isObserverRegistered else { return }
         isObserverRegistered = true
-        settingsLock.unlock()
 
         NotificationCenter.default.addObserver(
             forName: .notchPresentationModeChanged,
             object: nil,
             queue: .main
         ) { _ in
-            refreshCachedSettings()
+            MainActor.assumeIsolated {
+                refreshCachedSettings()
+            }
         }
     }
 
@@ -275,8 +253,6 @@ struct NotchPositionCalculator {
         if let screen = screen {
             return screen.safeAreaInsets.top > 0
         }
-        settingsLock.lock()
-        defer { settingsLock.unlock() }
         return _hasHardwareNotch
     }
 
@@ -296,39 +272,4 @@ struct NotchPositionCalculator {
     /// Gap between the right edge of the main notch and the satellite orb.
     /// Tucked snugly alongside the notch ear flare for a seamless Apple Dynamic Island look.
     static let orbGap: CGFloat = -2.5
-
-    /// Fixed canvas size for the Satellite Orb window to avoid backing-store jitter.
-    static let orbCanvasSize = CGSize(width: 360.0, height: 260.0)
-
-    /// Returns the screen frame for the Satellite Orb window canvas, anchored to the right of the main notch.
-    static func orbCanvasFrame(for screen: NSScreen, notchWidth: CGFloat) -> NSRect {
-        let notchX = (screen.frame.width - notchWidth) / 2.0 + screen.frame.origin.x
-        let notchMaxX = notchX + notchWidth
-        let x = notchMaxX + (isFloatingCapsule(for: screen) ? 8.0 : orbGap)
-        let topOffset = isFloatingCapsule(for: screen) ? floatingTopOffset(for: screen) : 0.0
-        let y = screen.frame.maxY - topOffset - orbCanvasSize.height
-
-        let clampedX = min(x, screen.frame.maxX - orbCanvasSize.width - 6.0)
-        return NSRect(x: round(clampedX), y: round(y), width: orbCanvasSize.width, height: orbCanvasSize.height)
-    }
-
-    /// Screen rect for mouse hit-testing of the active orb (compact or expanded).
-    static func orbHitRect(for screen: NSScreen, notchWidth: CGFloat, activeSize: CGSize, isExpanded: Bool) -> NSRect {
-        let isFloating = isFloatingCapsule(for: screen)
-        let notchX = (screen.frame.width - notchWidth) / 2.0 + screen.frame.origin.x
-        let notchMaxX = notchX + notchWidth
-        let x = notchMaxX + (isFloating ? 8.0 : orbGap)
-
-        let notchH = effectiveNotchHeight(for: screen)
-        let topOffset: CGFloat
-        if isFloating {
-            topOffset = floatingTopOffset(for: screen) + (isExpanded ? 0.0 : max(0.0, (notchH - activeSize.height) / 2.0))
-        } else {
-            topOffset = isExpanded ? 0.0 : max(2.0, (notchH - activeSize.height) / 2.0)
-        }
-        let y = screen.frame.maxY - topOffset - activeSize.height
-
-        let clampedX = min(x, screen.frame.maxX - activeSize.width - 6.0)
-        return NSRect(x: round(clampedX), y: round(y), width: ceil(activeSize.width), height: ceil(activeSize.height))
-    }
 }

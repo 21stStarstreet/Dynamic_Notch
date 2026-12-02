@@ -2,8 +2,8 @@
 // DynamicNotch / Features / Network
 //
 // Apple-grade Interactive System Dialog for internet connectivity loss.
-// Displays pulsing radar icon, clear typography, and liquid glass action buttons
-// (OK to dismiss, Settings to launch macOS Network Preferences).
+// Balanced two-row Liquid Glass layout (status header + concentric action buttons)
+// sized symmetrically for both Physical Notch and Floating Island presentations.
 
 import SwiftUI
 import AppKit
@@ -13,12 +13,10 @@ struct NoInternetAlertView: View {
     let onDismiss: () -> Void
     let onSettings: () -> Void
 
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
     @State private var isPulsing: Bool = false
-    @State private var isHoveringOK: Bool = false
-    @State private var isHoveringSettings: Bool = false
 
-    private let warningAmber = Color(red: 0.98, green: 0.58, blue: 0.12)
-    private let appleBlue    = Color(red: 0.04, green: 0.48, blue: 1.0)
+    private let warningAmber = Color(red: 0.98, green: 0.62, blue: 0.16)
 
     private var isTurkish: Bool {
         Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
@@ -30,8 +28,12 @@ struct NoInternetAlertView: View {
 
     private var subtitleText: String {
         isTurkish
-            ? "Wi-Fi veya Ethernet ağına bağlanın."
-            : "Connect to Wi-Fi or Ethernet to continue."
+            ? "Wi-Fi veya Ethernet bağlantısı kesildi."
+            : "Wi-Fi or Ethernet connection was lost."
+    }
+
+    private var statusText: String {
+        isTurkish ? "Çevrimdışı" : "Offline"
     }
 
     private var okText: String {
@@ -39,88 +41,104 @@ struct NoInternetAlertView: View {
     }
 
     private var settingsText: String {
-        isTurkish ? "Ayarlar" : "Settings"
+        isTurkish ? "Ağ Ayarları" : "Network Settings"
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        VStack(spacing: 12) {
 
-            // MARK: - Left: Wi-Fi Alert Icon
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundColor(warningAmber)
-                .frame(width: 30, height: 30)
-                .opacity(isPulsing ? 0.65 : 1.0)
+            // MARK: - Top Row: Amber Glass Icon + Clear Copy + Offline Status Pill (40pt)
+            HStack(alignment: .center, spacing: 11) {
+                ZStack {
+                    Circle()
+                        .fill(warningAmber.opacity(0.16))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(warningAmber.opacity(0.32), lineWidth: 0.5)
+                        )
+
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(warningAmber)
+                        .opacity(isPulsing ? 0.72 : 1.0)
+                        .animation(
+                            isPulsing
+                                ? .easeInOut(duration: 1.25).repeatForever(autoreverses: true)
+                                : .default,
+                            value: isPulsing
+                        )
+                }
+                .frame(width: 38, height: 38)
                 .onAppear {
-                    withAnimation(
-                        .easeInOut(duration: 1.1)
-                        .repeatForever(autoreverses: true)
-                    ) {
-                        isPulsing = true
-                    }
+                    isPulsing = isNotchContentVisible
+                }
+                .onChange(of: isNotchContentVisible) { _, visible in
+                    isPulsing = visible
+                }
+                .onDisappear {
+                    isPulsing = false
                 }
 
-            // MARK: - Center: Title & Subtitle Stack
-            VStack(alignment: .leading, spacing: 3) {
-                Text(titleText)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(titleText)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
 
-                Text(subtitleText)
-                    .font(.system(size: 10, weight: .regular))
-                    .foregroundColor(.white.opacity(0.68))
-                    .lineLimit(2)
-                    .lineSpacing(1.4)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(subtitleText)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            // MARK: - Right: Stacked Action Buttons (Settings on Top, Tamam on Bottom)
-            VStack(spacing: 5) {
-                // Primary: Settings Button
-                Button {
-                    onSettings()
-                } label: {
-                    Text(settingsText)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 22)
-                        .background(
+                HStack(spacing: 4.5) {
+                    Circle()
+                        .fill(warningAmber)
+                        .frame(width: 5, height: 5)
+                        .opacity(isPulsing ? 0.55 : 1.0)
+
+                    Text(statusText)
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(warningAmber)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(warningAmber.opacity(0.13))
+                        .overlay(
                             Capsule(style: .continuous)
-                                .fill(isHoveringSettings ? appleBlue.opacity(0.85) : appleBlue)
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(Color.white.opacity(0.25), lineWidth: 0.8)
-                                )
+                                .strokeBorder(warningAmber.opacity(0.28), lineWidth: 0.5)
                         )
-                }
-                .buttonStyle(.plain)
-                .onHover { isHoveringSettings = $0 }
+                )
+                .fixedSize()
+            }
+            .frame(height: 40)
 
-                // Secondary: Tamam / OK Button
-                Button {
+            // MARK: - Bottom Row: Borderless Tinted Capsule Action Buttons (36pt)
+            HStack(spacing: 10) {
+                AppleTintedCapsuleButton(
+                    title: okText,
+                    role: .neutral,
+                    size: .standard
+                ) {
                     onDismiss()
-                } label: {
-                    Text(okText)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.white.opacity(0.90))
-                        .frame(width: 68, height: 22)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(isHoveringOK ? 0.22 : 0.12))
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                                )
-                        )
                 }
-                .buttonStyle(.plain)
-                .onHover { isHoveringOK = $0 }
+
+                AppleTintedCapsuleButton(
+                    title: settingsText,
+                    systemImage: "wifi",
+                    role: .primary,
+                    size: .standard
+                ) {
+                    onSettings()
+                }
             }
-            .frame(width: 68)
+            .frame(height: 36)
         }
-        .frame(height: 50)
         .frame(maxWidth: .infinity)
+        .frame(height: 88)
     }
 }

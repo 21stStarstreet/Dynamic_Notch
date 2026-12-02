@@ -111,10 +111,10 @@ enum OnboardingStep: Int, CaseIterable, Equatable {
         switch self {
         case .shortcuts:
             let w = isNotchless ? max(baseWidth + 260, 460) : max(baseWidth + 240, 450)
-            return CGSize(width: w, height: 196)
+            return CGSize(width: w, height: 200)
         default:
             let w = isNotchless ? max(baseWidth + 240, 430) : max(baseWidth + 210, 420)
-            return CGSize(width: w, height: 182)
+            return CGSize(width: w, height: 186)
         }
     }
 }

@@ -15,6 +15,7 @@ struct TimerLiveActivityView: View {
     @ObservedObject var observer: TimerObserver
     var onCancel: (() -> Void)? = nil
 
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
     @State private var isHoveringPause: Bool = false
     @State private var isHoveringCancel: Bool = false
 
@@ -91,28 +92,35 @@ struct TimerLiveActivityView: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(timerOrange)
 
-                TimelineView(.animation(minimumInterval: 0.25, paused: currentItem.isPaused)) { context in
-                    let rem: TimeInterval = currentItem.isPaused
-                        ? (currentItem.remainingWhenPaused ?? currentItem.remaining)
-                        : max(0, currentItem.endDate.timeIntervalSince(context.date))
-                    let hours = Int(rem) / 3600
-                    let minutes = (Int(rem) % 3600) / 60
-                    let seconds = Int(rem) % 60
-                    let formatted = hours > 0
-                        ? String(format: "%02d:%02d:%02d", hours, minutes, seconds)
-                        : String(format: "%02d:%02d", minutes, seconds)
-
-                    Text(formatted)
-                        .font(.system(size: 27, weight: .bold, design: .rounded))
-                        .foregroundColor(timerOrange)
-                        .opacity(currentItem.isPaused ? 0.65 : 1.0)
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
+                if currentItem.isPaused || currentItem.isExpired || !isNotchContentVisible {
+                    countdownText(for: currentItem, at: Date())
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        countdownText(for: currentItem, at: context.date)
+                    }
                 }
             }
             .offset(y: 2.0)
         }
         .frame(height: 44)
+    }
+
+    @ViewBuilder
+    private func countdownText(for currentItem: TimerItem, at date: Date) -> some View {
+        let rem = currentItem.remaining(at: date)
+        let hours = Int(rem) / 3600
+        let minutes = (Int(rem) % 3600) / 60
+        let seconds = Int(rem) % 60
+        let formatted = hours > 0
+            ? String(format: "%02d:%02d:%02d", hours, minutes, seconds)
+            : String(format: "%02d:%02d", minutes, seconds)
+
+        Text(formatted)
+            .font(.system(size: 27, weight: .bold, design: .rounded))
+            .foregroundColor(timerOrange)
+            .opacity(currentItem.isPaused ? 0.65 : 1.0)
+            .monospacedDigit()
+            .contentTransition(.numericText())
     }
 
     private func handlePlayPause() {

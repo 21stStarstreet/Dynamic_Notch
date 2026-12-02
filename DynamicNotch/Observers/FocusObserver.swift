@@ -19,7 +19,7 @@ import ApplicationServices
 import Combine
 import notify
 
-final class FocusObserver: ObservableObject {
+final class FocusObserver: ObservableObject, ObserverLifecycleManaging {
 
     /// Current Focus / Do Not Disturb state (`true` = Focus active).
     @Published private(set) var isFocusActive: Bool = false
@@ -29,28 +29,88 @@ final class FocusObserver: ObservableObject {
 
     private var lastKnownFocusState: Bool? = nil
     private var darwinTokens: [Int32] = []
+    private var isDistributedRegistered: Bool = false
+    private var isLifecycleStarted: Bool = false
+    private var isLifecyclePaused: Bool = false
+    private let ioQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.focus.io", qos: .utility)
+    private var pendingDarwinRefreshWorkItem: DispatchWorkItem?
 
     private let assertionsURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/DoNotDisturb/DB/Assertions.json")
 
     // MARK: - Init / Deinit
 
-    init() {
-        // Seed initial state from Assertions.json (if readable) or ControlCenter's read-only extras bar.
-        if let initial = readCurrentSystemFocusState() {
-            lastKnownFocusState = initial
-            isFocusActive = initial
+    init(autoStart: Bool = true) {
+        isLifecycleStarted = autoStart
+        if autoStart {
+            attachFocusListeners()
         }
-
-        registerDarwinNotifications()
-        registerDistributedNotifications()
     }
 
     deinit {
+        detachFocusListeners()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            attachFocusListeners()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        detachFocusListeners()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            detachFocusListeners()
+        } else if isLifecycleStarted {
+            attachFocusListeners()
+        }
+    }
+
+    private func attachFocusListeners() {
+        if darwinTokens.isEmpty {
+            registerDarwinNotifications()
+        }
+        if !isDistributedRegistered {
+            registerDistributedNotifications()
+            isDistributedRegistered = true
+        }
+
+        // Seed initial state off the main thread from Assertions.json or ControlCenter extras bar.
+        ioQueue.async { [weak self] in
+            guard let self, let initial = self.readCurrentSystemFocusState() else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                if self.lastKnownFocusState == nil {
+                    self.lastKnownFocusState = initial
+                }
+                self.isFocusActive = initial
+            }
+        }
+    }
+
+    private func detachFocusListeners() {
+        pendingDarwinRefreshWorkItem?.cancel()
+        pendingDarwinRefreshWorkItem = nil
         for token in darwinTokens {
             notify_cancel(token)
         }
-        DistributedNotificationCenter.default().removeObserver(self)
+        darwinTokens.removeAll()
+        if isDistributedRegistered {
+            DistributedNotificationCenter.default().removeObserver(self)
+            isDistributedRegistered = false
+        }
     }
 
     // MARK: - 1. Distributed Notification Center (Authoritative Enable / Disable Signals)
@@ -76,10 +136,12 @@ final class FocusObserver: ObservableObject {
     }
 
     @objc private func handleDNDEnabled(_ notification: Notification) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         publishExplicitState(true)
     }
 
     @objc private func handleDNDDisabled(_ notification: Notification) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         publishExplicitState(false)
     }
 
@@ -93,17 +155,24 @@ final class FocusObserver: ObservableObject {
 
         for name in names {
             var token: Int32 = 0
-            let status = notify_register_dispatch(name, &token, DispatchQueue.main) { [weak self] _ in
-                guard let self else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                    guard let self, let state = self.readCurrentSystemFocusState() else { return }
-                    self.publishExplicitState(state)
-                }
+            let status = notify_register_dispatch(name, &token, ioQueue) { [weak self] _ in
+                self?.scheduleDebouncedDarwinRefresh()
             }
             if status == NOTIFY_STATUS_OK {
                 darwinTokens.append(token)
             }
         }
+    }
+
+    private func scheduleDebouncedDarwinRefresh() {
+        pendingDarwinRefreshWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused,
+                  let state = self.readCurrentSystemFocusState() else { return }
+            self.publishExplicitState(state)
+        }
+        pendingDarwinRefreshWorkItem = workItem
+        ioQueue.asyncAfter(deadline: .now() + 0.15, execute: workItem)
     }
 
     // MARK: - State Publishing
@@ -118,17 +187,32 @@ final class FocusObserver: ObservableObject {
         }
     }
 
-    /// Refreshes Focus UI state after an interactive toggle using system state readers,
-    /// falling back to `!previousState` if no authoritative reader returns a state.
-    func refreshStateAfterToggle(fallbackToggleFrom previousState: Bool, emitAlert: Bool) {
-        DispatchQueue.main.async { [weak self] in
+    /// Refreshes Focus UI state after an interactive toggle using off-main system state readers,
+    /// falling back to `!previousState` only when the toggle itself succeeded.
+    func refreshStateAfterToggle(
+        fallbackToggleFrom previousState: Bool,
+        didToggleSucceed: Bool = true,
+        emitAlert: Bool
+    ) {
+        ioQueue.async { [weak self] in
             guard let self else { return }
-            let resolvedState = self.readCurrentSystemFocusState() ?? !previousState
-            guard self.lastKnownFocusState != resolvedState || self.isFocusActive != resolvedState else { return }
-            self.lastKnownFocusState = resolvedState
-            self.isFocusActive       = resolvedState
-            if emitAlert {
-                self.focusChangeEvent = resolvedState
+            let authoritativeState = self.readCurrentSystemFocusState()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let resolvedState: Bool
+                if let authoritativeState {
+                    resolvedState = authoritativeState
+                } else if didToggleSucceed {
+                    resolvedState = !previousState
+                } else {
+                    return
+                }
+                guard self.lastKnownFocusState != resolvedState || self.isFocusActive != resolvedState else { return }
+                self.lastKnownFocusState = resolvedState
+                self.isFocusActive       = resolvedState
+                if emitAlert {
+                    self.focusChangeEvent = resolvedState
+                }
             }
         }
     }

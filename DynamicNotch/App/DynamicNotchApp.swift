@@ -28,6 +28,6 @@ enum DynamicNotchApp {
 
 enum AppConfig {
     static let appName = "DynamicNotch"
-    static let version = "1.9.10"
-    static let build = "1.9.10"
+    static let version = "1.10.25"
+    static let build = "1.10.25"
 }

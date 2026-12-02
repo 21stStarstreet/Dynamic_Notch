@@ -19,7 +19,7 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 
-final class VolumeObserver: ObservableObject {
+final class VolumeObserver: ObservableObject, ObserverLifecycleManaging {
 
     /// Current normalized output volume (0.0 … 1.0).
     @Published private(set) var volume: Float = 0.5
@@ -42,21 +42,67 @@ final class VolumeObserver: ObservableObject {
     private var lastKnownVolume: Float = -1.0
     private var lastKnownMuted: Bool? = nil
     private var lastMuteEventTime: Date = .distantPast
+    private let audioIOQueue = DispatchQueue(label: "com.dynamicnotch.volume.io", qos: .userInitiated)
+    private var lastManualVolumeSetTime: CFAbsoluteTime = 0
+    private var lastVolumeIPCDispatchTime: CFAbsoluteTime = 0
+    private var pendingVolumeTarget: (deviceID: AudioObjectID, volume: Float, shouldUnmute: Bool)?
+    private var pendingVolumeWorkItem: DispatchWorkItem?
 
     private var currentDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var propertyListener: AudioObjectPropertyListenerBlock?
     private var mutePropertyListener: AudioObjectPropertyListenerBlock?
     private var namePropertyListener: AudioObjectPropertyListenerBlock?
     private var deviceChangeListener: AudioObjectPropertyListenerBlock?
+    private var isLifecycleStarted: Bool = false
+    private var isLifecyclePaused: Bool = false
 
     // MARK: - Init / Deinit
 
     init() {
+        isLifecycleStarted = true
+        attachAudioListeners()
+    }
+
+    deinit {
+        detachAudioListeners()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            attachAudioListeners()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        detachAudioListeners()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            detachAudioListeners()
+        } else if isLifecycleStarted {
+            attachAudioListeners()
+        }
+    }
+
+    private func attachAudioListeners() {
+        guard deviceChangeListener == nil else { return }
         setupDeviceChangeListener()
         updateDevice(isInitial: true)
     }
 
-    deinit {
+    private func detachAudioListeners() {
+        pendingVolumeWorkItem?.cancel()
+        pendingVolumeWorkItem = nil
         tearDownVolumeListener()
         tearDownDeviceChangeListener()
     }
@@ -70,6 +116,7 @@ final class VolumeObserver: ObservableObject {
     )
 
     private func setupDeviceChangeListener() {
+        guard deviceChangeListener == nil else { return }
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.updateDevice(isInitial: false)
         }
@@ -90,6 +137,7 @@ final class VolumeObserver: ObservableObject {
             DispatchQueue.main,
             block
         )
+        deviceChangeListener = nil
     }
 
     // MARK: - Volume, Mute & Name Property Listeners
@@ -119,14 +167,12 @@ final class VolumeObserver: ObservableObject {
         fetchVolume(from: deviceID, shouldPublishEvent: !isInitial)
 
         let volBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.fetchOutputDeviceName(from: deviceID)
             self?.fetchVolume(from: deviceID, shouldPublishEvent: true)
         }
         propertyListener = volBlock
         AudioObjectAddPropertyListenerBlock(deviceID, &volumeAddress, DispatchQueue.main, volBlock)
 
         let muteBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.fetchOutputDeviceName(from: deviceID)
             self?.fetchMute(from: deviceID, shouldPublishEvent: true)
         }
         mutePropertyListener = muteBlock
@@ -159,6 +205,7 @@ final class VolumeObserver: ObservableObject {
             )
             namePropertyListener = nil
         }
+        currentDeviceID = AudioObjectID(kAudioObjectUnknown)
     }
 
     private func updateDevice(isInitial: Bool) {
@@ -269,7 +316,9 @@ final class VolumeObserver: ObservableObject {
         }
 
         // Suppress duplicate volume event if a hardware Mute toggle just fired within 180ms
-        if Date().timeIntervalSince(lastMuteEventTime) < 0.18 {
+        // or while the user is actively dragging a slider in DynamicNotch.
+        if Date().timeIntervalSince(lastMuteEventTime) < 0.18
+            || CFAbsoluteTimeGetCurrent() - lastManualVolumeSetTime < 0.20 {
             lastKnownVolume = clamped
             volume = clamped
             return
@@ -303,30 +352,74 @@ final class VolumeObserver: ObservableObject {
             : defaultOutputDevice()
         guard deviceID != AudioObjectID(kAudioObjectUnknown) else { return }
 
-        var clamped = min(max(newVolume, 0.0), 1.0)
-        let size = UInt32(MemoryLayout<Float>.size)
-        var addr = volumeAddress
+        let clamped = min(max(newVolume, 0.0), 1.0)
+        let shouldUnmute = isMuted && clamped > 0.005
 
-        if isMuted && clamped > 0.005 {
-            var unmuteVal: UInt32 = 0
-            var mAddr = muteAddress
-            AudioObjectSetPropertyData(deviceID, &mAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &unmuteVal)
+        if shouldUnmute {
             isMuted = false
             lastKnownMuted = false
         }
 
-        let status = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &clamped)
-        if status != noErr {
-            var ch1Addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyVolumeScalar,
-                mScope:    kAudioDevicePropertyScopeOutput,
-                mElement:  1
-            )
-            AudioObjectSetPropertyData(deviceID, &ch1Addr, 0, nil, size, &clamped)
+        lastKnownVolume = clamped
+        if abs(volume - clamped) >= 0.002 {
+            volume = clamped
         }
 
-        lastKnownVolume = clamped
-        volume = clamped
+        let now = CFAbsoluteTimeGetCurrent()
+        lastManualVolumeSetTime = now
+        pendingVolumeTarget = (deviceID: deviceID, volume: clamped, shouldUnmute: shouldUnmute)
+
+        let elapsed = now - lastVolumeIPCDispatchTime
+        if elapsed >= 0.016 {
+            flushPendingVolumeIPC()
+        } else if pendingVolumeWorkItem == nil {
+            let delay = max(0.001, 0.016 - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                self?.flushPendingVolumeIPC()
+            }
+            pendingVolumeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func flushPendingVolumeIPC() {
+        pendingVolumeWorkItem?.cancel()
+        pendingVolumeWorkItem = nil
+        guard let target = pendingVolumeTarget else { return }
+        pendingVolumeTarget = nil
+
+        let now = CFAbsoluteTimeGetCurrent()
+        lastVolumeIPCDispatchTime = now
+        lastManualVolumeSetTime = now
+
+        var volAddr = volumeAddress
+        var mAddr = muteAddress
+
+        audioIOQueue.async {
+            if target.shouldUnmute {
+                var unmuteVal: UInt32 = 0
+                AudioObjectSetPropertyData(
+                    target.deviceID,
+                    &mAddr,
+                    0,
+                    nil,
+                    UInt32(MemoryLayout<UInt32>.size),
+                    &unmuteVal
+                )
+            }
+
+            var value = target.volume
+            let size = UInt32(MemoryLayout<Float>.size)
+            let status = AudioObjectSetPropertyData(target.deviceID, &volAddr, 0, nil, size, &value)
+            if status != noErr {
+                var ch1Addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope:    kAudioDevicePropertyScopeOutput,
+                    mElement:  1
+                )
+                AudioObjectSetPropertyData(target.deviceID, &ch1Addr, 0, nil, size, &value)
+            }
+        }
     }
 
     func toggleMute() {

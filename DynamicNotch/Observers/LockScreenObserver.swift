@@ -12,12 +12,22 @@ import CoreGraphics
 final class LockScreenObserver: ObservableObject {
 
     @Published private(set) var isLocked: Bool = false
-    private var pollTimer: AnyCancellable?
+    private var wakeVerifyWorkItem: DispatchWorkItem?
+    private let checkQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.lockscreen.check", qos: .utility)
+    private var isStopped: Bool = false
 
     init() {
         setupObservers()
-        checkInitialLockState()
-        setupPollingTimer()
+        verifyLockState()
+    }
+
+    func stop() {
+        guard !isStopped else { return }
+        isStopped = true
+        wakeVerifyWorkItem?.cancel()
+        wakeVerifyWorkItem = nil
+        DistributedNotificationCenter.default().removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     private func setupObservers() {
@@ -105,8 +115,8 @@ final class LockScreenObserver: ObservableObject {
     @objc private func screensDidSleep() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.pollTimer?.cancel()
-            self.pollTimer = nil
+            self.wakeVerifyWorkItem?.cancel()
+            self.wakeVerifyWorkItem = nil
             if !self.isLocked {
                 self.isLocked = true
             }
@@ -116,22 +126,18 @@ final class LockScreenObserver: ObservableObject {
     @objc private func screensDidWake() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.setupPollingTimer()
-            self.checkInitialLockState()
+            self.verifyLockState()
+            self.wakeVerifyWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.verifyLockState()
+            }
+            self.wakeVerifyWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
         }
     }
 
-    private func setupPollingTimer() {
-        pollTimer?.cancel()
-        pollTimer = Timer.publish(every: 4.0, tolerance: 1.0, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.pollLockState()
-            }
-    }
-
-    private func pollLockState() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+    private func verifyLockState() {
+        checkQueue.async { [weak self] in
             guard let self else { return }
             if let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any] {
                 let locked: Bool
@@ -143,7 +149,8 @@ final class LockScreenObserver: ObservableObject {
                     locked = false
                 }
 
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
                     if self.isLocked != locked {
                         self.isLocked = locked
                     }
@@ -152,13 +159,7 @@ final class LockScreenObserver: ObservableObject {
         }
     }
 
-    private func checkInitialLockState() {
-        pollLockState()
-    }
-
     deinit {
-        pollTimer?.cancel()
-        DistributedNotificationCenter.default().removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        stop()
     }
 }

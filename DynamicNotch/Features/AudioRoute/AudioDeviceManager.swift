@@ -10,7 +10,7 @@ import AudioToolbox
 import AppKit
 
 @MainActor
-final class AudioDeviceManager: ObservableObject {
+final class AudioDeviceManager: ObservableObject, ObserverLifecycleManaging {
 
     static let shared = AudioDeviceManager()
 
@@ -29,10 +29,66 @@ final class AudioDeviceManager: ObservableObject {
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultInputDeviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var refreshDebounceWorkItem: DispatchWorkItem?
+    private var inputVolumeDebounceWorkItem: DispatchWorkItem?
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
 
     private init() {
         refreshDevices()
         setupListeners()
+    }
+
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            setupListeners()
+            refreshDevices()
+        }
+    }
+
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        refreshDebounceWorkItem?.cancel()
+        refreshDebounceWorkItem = nil
+        inputVolumeDebounceWorkItem?.cancel()
+        inputVolumeDebounceWorkItem = nil
+        removeListeners()
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            refreshDebounceWorkItem?.cancel()
+            refreshDebounceWorkItem = nil
+            inputVolumeDebounceWorkItem?.cancel()
+            inputVolumeDebounceWorkItem = nil
+            removeListeners()
+        } else if isLifecycleStarted {
+            setupListeners()
+            refreshDevices()
+        }
+    }
+
+    private func scheduleDebouncedRefresh(delay: TimeInterval = 0.10) {
+        refreshDebounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshDevices()
+        }
+        refreshDebounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func scheduleDebouncedInputVolumeRefresh(delay: TimeInterval = 0.05) {
+        inputVolumeDebounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshInputVolume()
+        }
+        inputVolumeDebounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     // MARK: - CoreAudio Device Discovery
@@ -67,37 +123,44 @@ final class AudioDeviceManager: ObservableObject {
         guard status == noErr else { return }
 
         let defaultID = getDefaultOutputDeviceID()
+        let defaultInputID = getDefaultInputDeviceID()
         var list: [AudioOutputDevice] = []
+        var inList: [AudioDeviceItem] = []
 
         for deviceID in deviceIDs {
-            // Filter: Only include devices with active output channels/streams
-            guard hasOutputStreams(deviceID: deviceID) else { continue }
+            let hasOut = hasOutputStreams(deviceID: deviceID)
+            let hasIn = hasInputStreams(deviceID: deviceID)
+            guard hasOut || hasIn else { continue }
 
             let name = getDeviceName(deviceID: deviceID)
             guard !name.isEmpty else { continue }
 
             let uid = getDeviceUID(deviceID: deviceID)
             let transport = getDeviceTransportType(deviceID: deviceID)
-            let isDefault = (deviceID == defaultID)
 
-            list.append(AudioOutputDevice(
-                id: deviceID,
-                uid: uid,
-                name: name,
-                transportType: transport,
-                isCurrentDefault: isDefault
-            ))
+            if hasOut {
+                list.append(AudioOutputDevice(
+                    id: deviceID,
+                    uid: uid,
+                    name: name,
+                    transportType: transport,
+                    isCurrentDefault: (deviceID == defaultID)
+                ))
+            }
+
+            if hasIn {
+                inList.append(AudioDeviceItem(
+                    id: deviceID,
+                    uid: uid,
+                    name: name,
+                    transportType: transport,
+                    isCurrentDefault: (deviceID == defaultInputID),
+                    isInput: true
+                ))
+            }
         }
 
-        // Sort: Active default device first, then built-in speakers, then alphabetical
-        list.sort { d1, d2 in
-            if d1.isCurrentDefault { return true }
-            if d2.isCurrentDefault { return false }
-            if d1.transportType == .builtIn && d2.transportType != .builtIn { return true }
-            if d1.transportType != .builtIn && d2.transportType == .builtIn { return false }
-            return d1.name.localizedCaseInsensitiveCompare(d2.name) == .orderedAscending
-        }
-
+        sortOutputDevices(&list)
         if self.outputDevices != list {
             self.outputDevices = list
         }
@@ -106,34 +169,7 @@ final class AudioDeviceManager: ObservableObject {
             self.currentDefaultDevice = newDefaultOut
         }
 
-        // Input Devices (Microphones)
-        let defaultInputID = getDefaultInputDeviceID()
-        var inList: [AudioDeviceItem] = []
-
-        for deviceID in deviceIDs {
-            guard hasInputStreams(deviceID: deviceID) else { continue }
-            let name = getDeviceName(deviceID: deviceID)
-            guard !name.isEmpty else { continue }
-            let uid = getDeviceUID(deviceID: deviceID)
-            let transport = getDeviceTransportType(deviceID: deviceID)
-            let isDefault = (deviceID == defaultInputID)
-
-            inList.append(AudioDeviceItem(
-                id: deviceID,
-                uid: uid,
-                name: name,
-                transportType: transport,
-                isCurrentDefault: isDefault,
-                isInput: true
-            ))
-        }
-
-        inList.sort { d1, d2 in
-            if d1.isCurrentDefault { return true }
-            if d2.isCurrentDefault { return false }
-            return d1.name.localizedCaseInsensitiveCompare(d2.name) == .orderedAscending
-        }
-
+        sortInputDevices(&inList)
         if self.inputDevices != inList {
             self.inputDevices = inList
         }
@@ -147,6 +183,25 @@ final class AudioDeviceManager: ObservableObject {
             refreshInputVolume()
         } else {
             removeInputListeners()
+        }
+    }
+
+    private func sortOutputDevices(_ list: inout [AudioOutputDevice]) {
+        // Sort: Active default device first, then built-in speakers, then alphabetical
+        list.sort { d1, d2 in
+            if d1.isCurrentDefault { return true }
+            if d2.isCurrentDefault { return false }
+            if d1.transportType == .builtIn && d2.transportType != .builtIn { return true }
+            if d1.transportType != .builtIn && d2.transportType == .builtIn { return false }
+            return d1.name.localizedCaseInsensitiveCompare(d2.name) == .orderedAscending
+        }
+    }
+
+    private func sortInputDevices(_ inList: inout [AudioDeviceItem]) {
+        inList.sort { d1, d2 in
+            if d1.isCurrentDefault { return true }
+            if d2.isCurrentDefault { return false }
+            return d1.name.localizedCaseInsensitiveCompare(d2.name) == .orderedAscending
         }
     }
 
@@ -173,7 +228,25 @@ final class AudioDeviceManager: ObservableObject {
 
         if status == noErr {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-            refreshDevices()
+            var updated = outputDevices.map { item in
+                AudioOutputDevice(
+                    id: item.id,
+                    uid: item.uid,
+                    name: item.name,
+                    transportType: item.transportType,
+                    isCurrentDefault: (item.id == device.id),
+                    isInput: item.isInput
+                )
+            }
+            sortOutputDevices(&updated)
+            if self.outputDevices != updated {
+                self.outputDevices = updated
+            }
+            let newDefault = updated.first(where: { $0.isCurrentDefault })
+            if self.currentDefaultDevice != newDefault {
+                self.currentDefaultDevice = newDefault
+            }
+            scheduleDebouncedRefresh(delay: 0.10)
             return true
         }
         return false
@@ -200,7 +273,29 @@ final class AudioDeviceManager: ObservableObject {
 
         if status == noErr {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-            refreshDevices()
+            var updated = inputDevices.map { item in
+                AudioDeviceItem(
+                    id: item.id,
+                    uid: item.uid,
+                    name: item.name,
+                    transportType: item.transportType,
+                    isCurrentDefault: (item.id == device.id),
+                    isInput: item.isInput
+                )
+            }
+            sortInputDevices(&updated)
+            if self.inputDevices != updated {
+                self.inputDevices = updated
+            }
+            let newDefault = updated.first(where: { $0.isCurrentDefault })
+            if self.currentDefaultInputDevice != newDefault {
+                self.currentDefaultInputDevice = newDefault
+            }
+            if let defaultInput = self.currentDefaultInputDevice {
+                setupInputListeners(deviceID: defaultInput.id)
+                refreshInputVolume()
+            }
+            scheduleDebouncedRefresh(delay: 0.10)
             return true
         }
         return false
@@ -351,8 +446,8 @@ final class AudioDeviceManager: ObservableObject {
             mElement:  kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.refreshInputVolume()
+            MainActor.assumeIsolated {
+                self?.scheduleDebouncedInputVolumeRefresh()
             }
         }
         inputVolumeListenerBlock = block
@@ -364,8 +459,8 @@ final class AudioDeviceManager: ObservableObject {
             mElement:  kAudioObjectPropertyElementMain
         )
         let muteBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.refreshInputVolume()
+            MainActor.assumeIsolated {
+                self?.scheduleDebouncedInputVolumeRefresh()
             }
         }
         inputMuteListenerBlock = muteBlock
@@ -552,14 +647,15 @@ final class AudioDeviceManager: ObservableObject {
     // MARK: - Hardware Event Listeners
 
     private func setupListeners() {
+        guard devicesListenerBlock == nil else { return }
         var devicesAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         let dBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.refreshDevices()
+            MainActor.assumeIsolated {
+                self?.scheduleDebouncedRefresh()
             }
         }
         devicesListenerBlock = dBlock
@@ -576,8 +672,8 @@ final class AudioDeviceManager: ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
         let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.refreshDevices()
+            MainActor.assumeIsolated {
+                self?.scheduleDebouncedRefresh()
             }
         }
         defaultDeviceListenerBlock = defBlock
@@ -594,8 +690,8 @@ final class AudioDeviceManager: ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
         let defInBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.refreshDevices()
+            MainActor.assumeIsolated {
+                self?.scheduleDebouncedRefresh()
             }
         }
         defaultInputDeviceListenerBlock = defInBlock
@@ -608,6 +704,7 @@ final class AudioDeviceManager: ObservableObject {
     }
 
     private func removeListeners() {
+        removeInputListeners()
         if let dBlock = devicesListenerBlock {
             var devicesAddress = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDevices,
@@ -620,6 +717,7 @@ final class AudioDeviceManager: ObservableObject {
                 DispatchQueue.main,
                 dBlock
             )
+            devicesListenerBlock = nil
         }
         if let defBlock = defaultDeviceListenerBlock {
             var defaultAddress = AudioObjectPropertyAddress(
@@ -633,6 +731,7 @@ final class AudioDeviceManager: ObservableObject {
                 DispatchQueue.main,
                 defBlock
             )
+            defaultDeviceListenerBlock = nil
         }
         if let defInBlock = defaultInputDeviceListenerBlock {
             var defaultInputAddress = AudioObjectPropertyAddress(
@@ -646,6 +745,7 @@ final class AudioDeviceManager: ObservableObject {
                 DispatchQueue.main,
                 defInBlock
             )
+            defaultInputDeviceListenerBlock = nil
         }
     }
 }

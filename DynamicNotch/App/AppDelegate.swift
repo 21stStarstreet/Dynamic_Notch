@@ -23,15 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var settingsWindowController: SettingsWindowController?
     private var clipboardHotKeyManager: ClipboardHotKeyManager?
-    private var timerHotKeyManager: TimerHotKeyManager?
-    private var hideHotKeyManager: HideHotKeyManager?
-    private var keyboardBrightnessHotKeyManager: KeyboardBrightnessHotKeyManager?
-    private var externalDriveHotKeyManager: ExternalDriveHotKeyManager?
-    private var calendarHotKeyManager: CalendarHotKeyManager?
-    private var hotspotHotKeyManager: HotspotHotKeyManager?
-    private var quickNoteHotKeyManager: QuickNoteHotKeyManager?
-    private var quickReminderHotKeyManager: QuickReminderHotKeyManager?
-    private var scribbleHotKeyManager: ScribbleHotKeyManager?
+    private var registeredHotKeyTokens: [GlobalHotKeyToken] = []
 
     // MARK: - Application Lifecycle
 
@@ -67,6 +59,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Present Welcome & Onboarding experience FIRST, before anything else!
         NotchOnboardingManager.shared.checkFirstLaunch()
 
+        setupStatusBarItem()
+
+        // Defer global hotkey taps and secondary system observers until after the initial launch frame.
+        DispatchQueue.main.async { [weak self] in
+            self?.setupHotKeyManagers()
+        }
+        notchViewModel.startDeferredServices()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        NSAppleEventManager.shared().removeEventHandler(
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
+        tearDownHotKeyManagers()
+        notchViewModel?.shutdown()
+    }
+
+    // MARK: - Deferred Hotkey Registration & Teardown
+
+    private func setupHotKeyManagers() {
         // Initialize global shortcut manager for Option + Shift + V or Cmd hold to open clipboard history
         clipboardHotKeyManager = ClipboardHotKeyManager { [weak self] in
             NotificationCenter.default.post(
@@ -79,32 +92,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Initialize global shortcut manager for Option + Shift + T to open Timer
-        timerHotKeyManager = TimerHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "T", "action": "timer"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleTimerManager()
+        let shortcutActions: [(DynamicNotchShortcut, (NotchViewModel) -> Void)] = [
+            (.timer,         { $0.toggleTimerManager() }),
+            (.hideNotch,     { $0.toggleHideNotch() }),
+            (.externalDrive, { $0.toggleExternalDriveManager() }),
+            (.calendar,      { $0.toggleCalendarManager() }),
+            (.hotspot,       { $0.toggleHotspotManager() }),
+            (.quickNote,     { $0.toggleQuickNote() }),
+            (.quickReminder, { $0.toggleQuickReminder() }),
+            (.scribble,      { $0.toggleScribble() })
+        ]
+
+        for (shortcut, action) in shortcutActions {
+            let token = GlobalHotKeyCenter.shared.register(
+                keyCode: shortcut.keyCode,
+                modifiers: shortcut.modifiers
+            ) { [weak self] in
+                NotificationCenter.default.post(
+                    name: .notchShortcutTriggered,
+                    object: nil,
+                    userInfo: ["key": shortcut.notificationKey, "action": shortcut.notificationAction]
+                )
+                if !NotchOnboardingManager.shared.isOnboardingActive, let vm = self?.notchViewModel {
+                    action(vm)
+                }
+            }
+            if let token {
+                registeredHotKeyTokens.append(token)
             }
         }
 
-        // Initialize global shortcut manager for Option + Shift + H to toggle hide/show Notch
-        hideHotKeyManager = HideHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "H", "action": "hideNotch"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleHideNotch()
-            }
-        }
-
-        // Initialize global shortcut manager for Keyboard Brightness (Option + F5/F6 or Ctrl + Option + Arrow)
-        keyboardBrightnessHotKeyManager = KeyboardBrightnessHotKeyManager(
+        // Keyboard Brightness shortcuts (Option + F5/F6 or Ctrl + Option + Arrow + Shift fine steps)
+        let brightnessTokens = GlobalHotKeyCenter.shared.registerKeyboardBrightnessShortcuts(
             onStepUp: { [weak self] fine in
                 self?.notchViewModel.stepKeyboardBrightnessUp(fine: fine)
             },
@@ -112,89 +131,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.notchViewModel.stepKeyboardBrightnessDown(fine: fine)
             }
         )
-
-        // Initialize global shortcut manager for Option + Shift + E to toggle External Drive card
-        externalDriveHotKeyManager = ExternalDriveHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "E", "action": "externalDrive"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleExternalDriveManager()
-            }
-        }
-
-        // Initialize global shortcut manager for Option + Shift + C to toggle Calendar card
-        calendarHotKeyManager = CalendarHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "C", "action": "calendar"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleCalendarManager()
-            }
-        }
-
-        // Initialize global shortcut manager for Option + Shift + P to toggle Hotspot card
-        hotspotHotKeyManager = HotspotHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "P", "action": "hotspot"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleHotspotManager()
-            }
-        }
-
-        // Initialize global shortcut manager for Option + Shift + N to open Quick Note
-        quickNoteHotKeyManager = QuickNoteHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "N", "action": "quickNote"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleQuickNote()
-            }
-        }
-
-        // Initialize global shortcut manager for Option + Shift + R to open Quick Reminder
-        quickReminderHotKeyManager = QuickReminderHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "R", "action": "quickReminder"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleQuickReminder()
-            }
-        }
-
-        // Initialize global shortcut manager for Option + Shift + W to open Scribble HUD
-        scribbleHotKeyManager = ScribbleHotKeyManager { [weak self] in
-            NotificationCenter.default.post(
-                name: .notchShortcutTriggered,
-                object: nil,
-                userInfo: ["key": "W", "action": "scribble"]
-            )
-            if !NotchOnboardingManager.shared.isOnboardingActive {
-                self?.notchViewModel.toggleScribble()
-            }
-        }
-
-        setupStatusBarItem()
-
-        // Poll active media players (Spotify / Apple Music) shortly after launch.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.notchViewModel.mediaObserver.fetchCurrentInfo()
-        }
+        registeredHotKeyTokens.append(contentsOf: brightnessTokens)
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        // Explicit teardown is handled by deinit of observers.
+    private func tearDownHotKeyManagers() {
+        clipboardHotKeyManager?.tearDown()
+        clipboardHotKeyManager = nil
+        GlobalHotKeyCenter.shared.unregister(registeredHotKeyTokens)
+        registeredHotKeyTokens.removeAll()
+        GlobalHotKeyCenter.shared.unregisterAll()
     }
 
     // MARK: - System Edit Menu Setup (Cmd + A, C, V, X, Z)
@@ -247,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(versionItem)
         menu.addItem(.separator())
 
+        // MARK: - Geçici Olarak Gizlenen Menü Öğeleri (Timer, Klavye, Test Bildirimi, Onboarding)
+        /*
         // Timer Submenu for fast everyday productivity
         let timerMenu = NSMenu()
         addMenuItem(to: timerMenu, title: "1 Dakika", action: #selector(startTimer1m))
@@ -316,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         addMenuItem(to: menu, title: "✨ Karşılama ve Tanıtım (Onboarding)", action: #selector(showOnboarding))
         menu.addItem(.separator())
+        */
 
         let clipboardItem = NSMenuItem(
             title: "Pano Geçmişini Aç (⌥⇧V)",
@@ -423,7 +371,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSettings() {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(viewModel: notchViewModel)
+            let controller = SettingsWindowController(viewModel: notchViewModel)
+            controller.onWindowClose = { [weak self] in
+                self?.settingsWindowController = nil
+            }
+            settingsWindowController = controller
         }
         settingsWindowController?.show()
     }

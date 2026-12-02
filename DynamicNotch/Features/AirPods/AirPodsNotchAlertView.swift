@@ -44,10 +44,55 @@ struct AirPodsNotchAlertView: View {
         }
         .onDisappear {
             appearTask?.cancel()
+            appearTask = nil
         }
     }
 
     // MARK: - Visual Assembly (Official Apple Movie or 3D Fallback)
+
+    private static let videoURLLock = NSLock()
+    private static var videoURLCache: [String: URL?] = [:]
+
+    private static func resolvedVideoURL(for model: AirPodsModel) -> URL? {
+        let name: String
+        switch model {
+        case .airPodsPro2, .airPods4, .airPods3, .airPods, .airPodsPro:
+            name = "AirPods_Pro_Official"
+        case .airPodsMax, .unknown:
+            return nil
+        }
+
+        let cacheKey = "\(name)_\(model == .airPodsPro ? "pro1" : "default")"
+        videoURLLock.lock()
+        if let cached = videoURLCache[cacheKey] {
+            videoURLLock.unlock()
+            return cached
+        }
+        videoURLLock.unlock()
+
+        var resolved: URL? = nil
+        if let bundleURL = Bundle.main.url(forResource: name, withExtension: "mov") {
+            resolved = bundleURL
+        } else {
+            let localURL = URL(fileURLWithPath: "DynamicNotch/Resources/Media/\(name).mov")
+            if FileManager.default.fileExists(atPath: localURL.path) {
+                resolved = localURL
+            } else {
+                let sysPath = (model == .airPodsPro)
+                    ? "/System/Library/CoreServices/BluetoothUIService.app/Contents/Resources/Banner-PID-8203-Case-mov/Banner-PID-8203-Case-Loop.mov"
+                    : "/System/Library/CoreServices/BluetoothUIService.app/Contents/Resources/Banner-PID-8209-Case-mov/Banner-PID-8209-Case-Loop.mov"
+                let sysURL = URL(fileURLWithPath: sysPath)
+                if FileManager.default.fileExists(atPath: sysURL.path) {
+                    resolved = sysURL
+                }
+            }
+        }
+
+        videoURLLock.lock()
+        videoURLCache[cacheKey] = resolved
+        videoURLLock.unlock()
+        return resolved
+    }
 
     private var visualAssembly: some View {
         Group {
@@ -61,37 +106,7 @@ struct AirPodsNotchAlertView: View {
     }
 
     private var officialVideoURL: URL? {
-        let name: String
-        switch model {
-        case .airPodsPro2, .airPods4, .airPods3, .airPods:
-            name = "AirPods_Pro_2_Official"
-        case .airPodsPro:
-            name = "AirPods_Pro_1_Official"
-        case .airPodsMax, .unknown:
-            return nil
-        }
-
-        // 1. Check App Bundle
-        if let bundleURL = Bundle.main.url(forResource: name, withExtension: "mov") {
-            return bundleURL
-        }
-
-        // 2. Check local project Media directory
-        let localURL = URL(fileURLWithPath: "DynamicNotch/Resources/Media/\(name).mov")
-        if FileManager.default.fileExists(atPath: localURL.path) {
-            return localURL
-        }
-
-        // 3. Check macOS system BluetoothUIService resource directory
-        let sysPath = (model == .airPodsPro)
-            ? "/System/Library/CoreServices/BluetoothUIService.app/Contents/Resources/Banner-PID-8203-Case-mov/Banner-PID-8203-Case-Loop.mov"
-            : "/System/Library/CoreServices/BluetoothUIService.app/Contents/Resources/Banner-PID-8209-Case-mov/Banner-PID-8209-Case-Loop.mov"
-        let sysURL = URL(fileURLWithPath: sysPath)
-        if FileManager.default.fileExists(atPath: sysURL.path) {
-            return sysURL
-        }
-
-        return nil
+        Self.resolvedVideoURL(for: model)
     }
 
     // MARK: - Miniature 3D Assembly Fallback
@@ -148,6 +163,8 @@ struct AirPodsNotchAlertView: View {
 
     private func startAnimationSequence() {
         appearTask?.cancel()
+        appearTask = nil
+        guard Self.resolvedVideoURL(for: model) == nil else { return }
         phase = .revealingCase
 
         appearTask = Task { @MainActor in

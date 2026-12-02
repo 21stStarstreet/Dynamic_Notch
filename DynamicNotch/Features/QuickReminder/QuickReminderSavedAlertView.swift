@@ -71,18 +71,13 @@ struct QuickReminderSavedAlertView: View {
             Spacer(minLength: 8)
 
             // Tactile Close Button
-            Button(action: onDismiss) {
-                ZStack {
-                    Circle()
-                        .fill(Color.white.opacity(0.08))
-                        .frame(width: 24, height: 24)
-
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(.white.opacity(0.60))
-                }
-            }
-            .buttonStyle(.plain)
+            AppleTintedIconCircleButton(
+                systemImage: "xmark",
+                role: .neutral,
+                diameter: 24,
+                iconSize: 9,
+                action: onDismiss
+            )
         }
         .frame(height: 52)
     }

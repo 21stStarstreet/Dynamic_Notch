@@ -9,22 +9,20 @@ import SwiftUI
 
 struct SynchronizedLyricsView: View {
 
-    @ObservedObject var viewModel: NowPlayingViewModel
+    @ObservedObject var lyricsState: NowPlayingLyricsState
+    let viewModel: NowPlayingViewModel
+    let accentColor: Color
     let observer: MediaObserver
 
     @State private var hoveredLineId: UUID? = nil
     @State private var autoScrollEnabled: Bool = true
     @State private var manualScrollDebounce: Task<Void, Never>? = nil
 
-    private var accentColor: Color {
-        viewModel.accentColor
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            if viewModel.isLoadingLyrics {
+            if lyricsState.isLoadingLyrics {
                 loadingView
-            } else if let lyrics = viewModel.currentLyrics, lyrics.hasLyrics {
+            } else if let lyrics = lyricsState.currentLyrics, lyrics.hasLyrics {
                 if lyrics.isSynced && !lyrics.lines.isEmpty {
                     syncedLyricsList(lyrics: lyrics)
                 } else if let plain = lyrics.plainLyrics, !plain.isEmpty {
@@ -39,6 +37,11 @@ struct SynchronizedLyricsView: View {
         .frame(maxWidth: .infinity)
         .frame(height: 112)
         .clipped()
+        .onDisappear {
+            manualScrollDebounce?.cancel()
+            manualScrollDebounce = nil
+            NotchViewModel.shared?.setHoveringInteractiveScrollZone(false)
+        }
     }
 
     // MARK: - Synchronized Lyrics Stream
@@ -51,13 +54,14 @@ struct SynchronizedLyricsView: View {
                     Color.clear.frame(height: 16)
 
                     // Instrumental prelude if elapsed time < first line
-                    if let firstLine = lyrics.lines.first, viewModel.liveElapsedTime < firstLine.timestamp - 1.5 {
+                    if lyricsState.isInPrelude {
                         preludeInstrumentalView
                             .id("prelude_dots")
                     }
 
-                    ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
-                        let isActive = (index == viewModel.activeLyricIndex)
+                    ForEach(lyrics.lines.indices, id: \.self) { index in
+                        let line = lyrics.lines[index]
+                        let isActive = (index == lyricsState.activeLyricIndex)
                         let isHovered = (hoveredLineId == line.id)
 
                         lyricLineRow(line: line, isActive: isActive, isHovered: isHovered)
@@ -74,6 +78,7 @@ struct SynchronizedLyricsView: View {
                     // Bottom breathing space
                     Color.clear.frame(height: 24)
                 }
+                .id(lyrics.lines.first?.id)
                 .padding(.horizontal, 4)
             }
             // Apple Music signature top and bottom gradient fade
@@ -92,14 +97,14 @@ struct SynchronizedLyricsView: View {
             .onHover { hovering in
                 NotchViewModel.shared?.setHoveringInteractiveScrollZone(hovering)
             }
-            .onChange(of: viewModel.activeLyricIndex) { _, newIndex in
+            .onChange(of: lyricsState.activeLyricIndex) { _, newIndex in
                 guard autoScrollEnabled, let newIndex else { return }
                 withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
                     proxy.scrollTo(newIndex, anchor: .center)
                 }
             }
             .onAppear {
-                if let active = viewModel.activeLyricIndex {
+                if let active = lyricsState.activeLyricIndex {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                         proxy.scrollTo(active, anchor: .center)
                     }
@@ -154,7 +159,7 @@ struct SynchronizedLyricsView: View {
         manualScrollDebounce?.cancel()
 
         viewModel.liveElapsedTime = line.timestamp
-        viewModel.activeLyricIndex = index
+        lyricsState.activeLyricIndex = index
         observer.seek(to: line.timestamp)
 
         withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
@@ -269,6 +274,7 @@ struct SynchronizedLyricsView: View {
 
 struct PulsingDotsView: View {
     let tint: Color
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
     @State private var isPulsing: Bool = false
 
     var body: some View {
@@ -280,15 +286,21 @@ struct PulsingDotsView: View {
                     .opacity(isPulsing ? 0.90 : 0.25)
                     .scaleEffect(isPulsing ? 1.15 : 0.85)
                     .animation(
-                        .easeInOut(duration: 0.6)
-                            .repeatForever(autoreverses: true)
-                            .delay(Double(index) * 0.18),
+                        isPulsing
+                            ? .easeInOut(duration: 0.6).repeatForever(autoreverses: true).delay(Double(index) * 0.18)
+                            : .default,
                         value: isPulsing
                     )
             }
         }
         .onAppear {
-            isPulsing = true
+            isPulsing = isNotchContentVisible
+        }
+        .onChange(of: isNotchContentVisible) { _, visible in
+            isPulsing = visible
+        }
+        .onDisappear {
+            isPulsing = false
         }
     }
 }

@@ -9,8 +9,19 @@ final class MediaFavoritesManager: @unchecked Sendable {
 
     static let shared = MediaFavoritesManager()
 
+    private static let trackIDRegex = try? NSRegularExpression(pattern: #"[0-9A-Za-z]{22}"#)
+    private static let titleBracketSuffixRegex = try? NSRegularExpression(
+        pattern: #"\s*[\(\[](remaster(ed)?|feat\.?|ft\.?|with|official|demo|live|slowed|reverb|radio edit).*?[\)\]]"#,
+        options: [.caseInsensitive]
+    )
+    private static let titleDashSuffixRegex = try? NSRegularExpression(
+        pattern: #"\s*-\s*(remaster(ed)?|radio edit|bonus track|live|demo|slowed|reverb).*$"#,
+        options: [.caseInsensitive]
+    )
+
     private let userDefaultsKey = "DynamicNotch_LikedTracks"
     private let queue = DispatchQueue(label: "com.dynamicnotch.mediafavorites", attributes: .concurrent)
+    private let persistQueue = DispatchQueue(label: "com.dynamicnotch.mediafavorites.persist", qos: .utility)
     private var likedTrackKeys: Set<String> = []
 
     private init() {
@@ -34,10 +45,16 @@ final class MediaFavoritesManager: @unchecked Sendable {
 
         var titles = Set<String>([cleanTitle])
         // Remove remaster, feat, ft, with, live, demo, slowed, etc.
-        let strippedTitle = cleanTitle
-            .replacingOccurrences(of: #"\s*[\(\[](remaster(ed)?|feat\.?|ft\.?|with|official|demo|live|slowed|reverb|radio edit).*?[\)\]]"#, with: "", options: [.regularExpression, .caseInsensitive])
-            .replacingOccurrences(of: #"\s*-\s*(remaster(ed)?|radio edit|bonus track|live|demo|slowed|reverb).*$"#, with: "", options: [.regularExpression, .caseInsensitive])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var strippedTitle = cleanTitle
+        if let bracketRegex = Self.titleBracketSuffixRegex {
+            let range = NSRange(strippedTitle.startIndex..<strippedTitle.endIndex, in: strippedTitle)
+            strippedTitle = bracketRegex.stringByReplacingMatches(in: strippedTitle, options: [], range: range, withTemplate: "")
+        }
+        if let dashRegex = Self.titleDashSuffixRegex {
+            let range = NSRange(strippedTitle.startIndex..<strippedTitle.endIndex, in: strippedTitle)
+            strippedTitle = dashRegex.stringByReplacingMatches(in: strippedTitle, options: [], range: range, withTemplate: "")
+        }
+        strippedTitle = strippedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !strippedTitle.isEmpty {
             titles.insert(strippedTitle)
         }
@@ -67,8 +84,7 @@ final class MediaFavoritesManager: @unchecked Sendable {
     func allLikedTrackIDs() -> Set<String> {
         return queue.sync {
             var ids = Set<String>()
-            let pattern = #"[0-9A-Za-z]{22}"#
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return ids }
+            guard let regex = Self.trackIDRegex else { return ids }
             for key in likedTrackKeys {
                 let range = NSRange(key.startIndex..<key.endIndex, in: key)
                 if let match = regex.firstMatch(in: key, options: [], range: range),
@@ -85,8 +101,7 @@ final class MediaFavoritesManager: @unchecked Sendable {
             return []
         }
         var variants = [rawID]
-        let pattern = #"[0-9A-Za-z]{22}"#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
+        if let regex = Self.trackIDRegex {
             let range = NSRange(rawID.startIndex..<rawID.endIndex, in: rawID)
             if let match = regex.firstMatch(in: rawID, options: [], range: range),
                let swiftRange = Range(match.range, in: rawID) {
@@ -148,7 +163,7 @@ final class MediaFavoritesManager: @unchecked Sendable {
         let idVariants = extractIDVariants(from: track.trackID)
         guard !titleKeys.isEmpty || !idVariants.isEmpty else { return }
 
-        queue.sync(flags: .barrier) {
+        let snapshot: [String] = queue.sync(flags: .barrier) {
             if favorited {
                 for key in titleKeys {
                     likedTrackKeys.insert(key)
@@ -164,7 +179,11 @@ final class MediaFavoritesManager: @unchecked Sendable {
                     likedTrackKeys.remove(variant)
                 }
             }
-            UserDefaults.standard.set(Array(likedTrackKeys), forKey: userDefaultsKey)
+            return Array(likedTrackKeys)
+        }
+
+        persistQueue.async { [userDefaultsKey] in
+            UserDefaults.standard.set(snapshot, forKey: userDefaultsKey)
         }
     }
 }

@@ -12,6 +12,8 @@ struct SatelliteOrbView: View {
     let content: NotchState.ContentType
     var isDragging: Bool = false
 
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
+
     static let diameter: CGFloat = 28.0
 
     var body: some View {
@@ -60,29 +62,11 @@ struct SatelliteOrbView: View {
             )
 
         case .timer(let item):
-            TimelineView(.animation(minimumInterval: 0.25, paused: item.isPaused)) { context in
-                let rem: TimeInterval = item.isPaused
-                    ? (item.remainingWhenPaused ?? item.remaining)
-                    : max(0, item.endDate.timeIntervalSince(context.date))
-                let isUrgent = rem <= 60.0
-                let isExpired = rem <= 0
-                let tintColor: Color = isExpired ? .notchRed : (isUrgent ? .notchRed : .notchOrange)
-                let progress = item.totalDuration > 0 ? max(0, min(1, rem / item.totalDuration)) : 1.0
-
-                ZStack {
-                    Circle()
-                        .stroke(tintColor.opacity(0.22), lineWidth: 1.8)
-                        .frame(width: 18.5, height: 18.5)
-
-                    Circle()
-                        .trim(from: 0, to: CGFloat(progress))
-                        .stroke(tintColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                        .frame(width: 18.5, height: 18.5)
-                        .rotationEffect(.degrees(-90))
-
-                    Image(systemName: item.isPaused ? "pause.fill" : "timer")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(tintColor)
+            if item.isPaused || item.isExpired || !isNotchContentVisible {
+                timerOrbRing(for: item, at: Date())
+            } else {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    timerOrbRing(for: item, at: context.date)
                 }
             }
 
@@ -314,6 +298,31 @@ struct SatelliteOrbView: View {
             Circle()
                 .fill(Color.notchGreen)
                 .frame(width: 7, height: 7)
+        }
+    }
+
+    @ViewBuilder
+    private func timerOrbRing(for item: TimerItem, at date: Date) -> some View {
+        let rem = item.remaining(at: date)
+        let isUrgent = rem <= 60.0
+        let isExpired = rem <= 0
+        let tintColor: Color = isExpired ? .notchRed : (isUrgent ? .notchRed : .notchOrange)
+        let progress = item.totalDuration > 0 ? max(0, min(1, rem / item.totalDuration)) : 1.0
+
+        ZStack {
+            Circle()
+                .stroke(tintColor.opacity(0.22), lineWidth: 1.8)
+                .frame(width: 18.5, height: 18.5)
+
+            Circle()
+                .trim(from: 0, to: CGFloat(progress))
+                .stroke(tintColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                .frame(width: 18.5, height: 18.5)
+                .rotationEffect(.degrees(-90))
+
+            Image(systemName: item.isPaused ? "pause.fill" : "timer")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(tintColor)
         }
     }
 }

@@ -60,6 +60,7 @@ final class RemindersService {
     static let shared = RemindersService()
 
     private let eventStore = EKEventStore()
+    private let eventStoreQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.reminders.eventstore", qos: .userInitiated)
 
     private init() {}
 
@@ -132,7 +133,7 @@ final class RemindersService {
         isHighPriority: Bool,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        eventStoreQueue.async { [weak self] in
             guard let self else { return }
 
             let reminder = EKReminder(eventStore: self.eventStore)
@@ -176,56 +177,58 @@ final class RemindersService {
         isHighPriority: Bool,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let escapedTitle = title
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "\n", with: " ")
+        let escapedTitle = title
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
 
-            var properties: [String] = ["name:\"\(escapedTitle)\""]
+        var properties: [String] = ["name:\"\(escapedTitle)\""]
 
-            if isHighPriority {
-                properties.append("priority:1")
-            }
+        if isHighPriority {
+            properties.append("priority:1")
+        }
 
-            if let dueComps = dueOption.dueDateComponents, let date = Calendar.current.date(from: dueComps) {
-                let formatter = DateFormatter()
-                formatter.locale = Locale(identifier: "en_US_POSIX")
-                formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-                let dateStr = formatter.string(from: date)
-                properties.append("due date:date \"\(dateStr)\"")
-            }
-
-            let propsString = properties.joined(separator: ", ")
-
-            let scriptSource = """
-            tell application id "com.apple.reminders"
-                try
-                    tell default list
-                        make new reminder with properties {\(propsString)}
-                    end tell
-                on error
-                    try
-                        make new reminder with properties {\(propsString)}
-                    end try
-                end try
-            end tell
+        var datePrelude = ""
+        if let dueComps = dueOption.dueDateComponents,
+           let year = dueComps.year,
+           let month = dueComps.month,
+           let day = dueComps.day {
+            let hour = dueComps.hour ?? 9
+            let minute = dueComps.minute ?? 0
+            datePrelude = """
+            set targetDate to current date
+            set day of targetDate to 1
+            set year of targetDate to \(year)
+            set month of targetDate to \(month)
+            set day of targetDate to \(day)
+            set hours of targetDate to \(hour)
+            set minutes of targetDate to \(minute)
+            set seconds of targetDate to 0
             """
+            properties.append("due date:targetDate")
+        }
 
-            var errorInfo: NSDictionary?
-            guard let script = NSAppleScript(source: scriptSource) else {
-                DispatchQueue.main.async {
-                    completion(.failure(RemindersError.saveFailed("AppleScript derlenemedi")))
-                }
-                return
-            }
+        let propsString = properties.joined(separator: ", ")
 
-            script.executeAndReturnError(&errorInfo)
+        let scriptSource = """
+        \(datePrelude)
+        tell application id "com.apple.reminders"
+            try
+                tell default list
+                    make new reminder with properties {\(propsString)}
+                end tell
+            on error
+                try
+                    make new reminder with properties {\(propsString)}
+                end try
+            end try
+        end tell
+        """
 
+        AppleScriptExecutor.executeAsync(scriptSource) { _, errorMessage in
             DispatchQueue.main.async {
-                if let errorInfo = errorInfo {
-                    let msg = errorInfo[NSAppleScript.errorMessage] as? String ?? "Bilinmeyen hata"
-                    completion(.failure(RemindersError.saveFailed(msg)))
+                if let errorMessage {
+                    completion(.failure(RemindersError.saveFailed(errorMessage)))
                 } else {
                     completion(.success(title))
                 }
@@ -236,16 +239,19 @@ final class RemindersService {
     // MARK: - EventKit Access Negotiation
 
     private func requestRemindersAccess(completion: @escaping (Bool) -> Void) {
-        if #available(macOS 14.0, *) {
-            eventStore.requestFullAccessToReminders { granted, _ in
-                DispatchQueue.main.async {
-                    completion(granted)
+        eventStoreQueue.async { [weak self] in
+            guard let self else { return }
+            if #available(macOS 14.0, *) {
+                self.eventStore.requestFullAccessToReminders { granted, _ in
+                    DispatchQueue.main.async {
+                        completion(granted)
+                    }
                 }
-            }
-        } else {
-            eventStore.requestAccess(to: .reminder) { granted, _ in
-                DispatchQueue.main.async {
-                    completion(granted)
+            } else {
+                self.eventStore.requestAccess(to: .reminder) { granted, _ in
+                    DispatchQueue.main.async {
+                        completion(granted)
+                    }
                 }
             }
         }

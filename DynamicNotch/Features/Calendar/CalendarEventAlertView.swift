@@ -12,7 +12,6 @@ struct CalendarEventAlertView: View {
     var onDismiss: (() -> Void)? = nil
 
     @ObservedObject private var manager = CalendarManager.shared
-    @State private var isActionHovered = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -56,36 +55,21 @@ struct CalendarEventAlertView: View {
 
             Spacer(minLength: 8)
 
-            // Right Action: Quick "Katıl" or "Göster" Button
-            Button {
+            // Right Action: Quick "Katıl" or "Aç" Button
+            AppleTintedCapsuleButton(
+                title: event.hasConference ? "Katıl" : "Aç",
+                systemImage: event.hasConference ? "arrow.up.right.video.fill" : "calendar",
+                role: .custom(event.conferencePlatform?.accentColor ?? AppleTintedCapsuleRole.primary.tintColor),
+                size: .compact,
+                fillsWidth: false
+            ) {
                 if event.hasConference {
                     manager.openMeeting(for: event)
                 } else {
                     manager.openInCalendar(for: event)
                 }
                 onDismiss?()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: event.hasConference ? "arrow.up.right.video.fill" : "calendar")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text(event.hasConference ? "Katıl" : "Aç")
-                        .font(.system(size: 11, weight: .bold))
-                }
-                .foregroundColor(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            (event.conferencePlatform?.accentColor ?? Color.blue)
-                                .opacity(isActionHovered ? 0.90 : 0.75)
-                        )
-                )
-                .scaleEffect(isActionHovered ? 1.04 : 1.0)
-                .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isActionHovered)
             }
-            .buttonStyle(.plain)
-            .onHover { isActionHovered = $0 }
         }
     }
 }

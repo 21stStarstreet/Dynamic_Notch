@@ -21,6 +21,7 @@ struct ScribbleCanvasView: View {
     @State private var recognitionTimer: Timer? = nil
     @State private var canvasSize: CGSize = CGSize(width: 360, height: 95)
     @State private var recognitionGeneration: Int = 0
+    @State private var lastInstantSnapshot: ScribbleRecognitionEngine.InstantRecognitionResult? = nil
 
     // Visual feedback
     @State private var flashSuccess: Bool = false
@@ -103,18 +104,21 @@ struct ScribbleCanvasView: View {
                         isDrawing = true
                         recognitionGeneration += 1
                         isRecognizing = false
+                        lastInstantSnapshot = nil
                         recognitionTimer?.invalidate()
                         recognitionTimer = nil
+                        ScribbleRecognitionEngine.shared.cancelPendingRecognition()
                     },
                     onStrokeCompleted: { updatedStrokes, size in
                         strokes = updatedStrokes
                         isDrawing = false
                         canvasSize = size
 
-                        // 1. Instant (<0.2ms) feedback: suggestions appear the exact millisecond the stroke ends
-                        let instant = ScribbleRecognitionEngine.shared.recognizeInstant(strokes: updatedStrokes, canvasSize: size)
-                        if !instant.isEmpty {
-                            candidates = instant
+                        // 1. Instant (<0.2ms) feedback + cached tier results for background refinement
+                        let instant = ScribbleRecognitionEngine.shared.recognizeInstantDetailed(strokes: updatedStrokes, canvasSize: size)
+                        lastInstantSnapshot = instant
+                        if !instant.candidates.isEmpty {
+                            candidates = instant.candidates
                         }
 
                         // 2. Schedule background Vision refinement
@@ -140,95 +144,68 @@ struct ScribbleCanvasView: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             // MARK: - Footer Quick Actions
-            HStack(spacing: 8) {
-                // Clear Canvas
-                Button(action: clearCanvas) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("Temizle")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(Color.white.opacity(0.60))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(Color.white.opacity(0.08))
-                    )
+            HStack(spacing: 6) {
+                AppleTintedCapsuleButton(
+                    title: "Temizle",
+                    systemImage: "trash",
+                    role: .destructive,
+                    size: .mini,
+                    fillsWidth: false,
+                    isDisabled: strokes.isEmpty
+                ) {
+                    clearCanvas()
                 }
-                .buttonStyle(.plain)
-                .disabled(strokes.isEmpty)
-                .opacity(strokes.isEmpty ? 0.40 : 1.0)
 
-                // Backspace
-                Button(action: handleBackspace) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "delete.left")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("Sil")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(Color.white.opacity(0.60))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(Color.white.opacity(0.08))
-                    )
+                AppleTintedCapsuleButton(
+                    title: "Sil",
+                    systemImage: "delete.left",
+                    role: .neutral,
+                    size: .mini,
+                    fillsWidth: false
+                ) {
+                    handleBackspace()
                 }
-                .buttonStyle(.plain)
 
-                // Space
-                Button(action: handleSpace) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "space")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("Boşluk")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(Color.white.opacity(0.60))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(Color.white.opacity(0.08))
-                    )
+                AppleTintedCapsuleButton(
+                    title: "Boşluk",
+                    systemImage: "space",
+                    role: .neutral,
+                    size: .mini,
+                    fillsWidth: false
+                ) {
+                    handleSpace()
                 }
-                .buttonStyle(.plain)
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                // Commit / Write Button
                 let primaryText = candidates.first?.text ?? ""
-                Button(action: {
+                AppleTintedCapsuleButton(
+                    title: primaryText.isEmpty ? "Yaz" : "Yaz: \(primaryText)",
+                    systemImage: "arrow.turn.down.left",
+                    role: .primary,
+                    size: .mini,
+                    fillsWidth: false,
+                    isDisabled: primaryText.isEmpty
+                ) {
                     if let first = candidates.first {
                         commitCandidate(first.text)
                     }
-                }) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.turn.down.left")
-                            .font(.system(size: 10, weight: .bold))
-
-                        Text(primaryText.isEmpty ? "Yaz" : "Yaz: \(primaryText)")
-                            .font(.system(size: 11.5, weight: .bold))
-                    }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 12)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(primaryText.isEmpty ? Color.white.opacity(0.12) : Color.blue)
-                    )
                 }
-                .buttonStyle(.plain)
-                .disabled(primaryText.isEmpty)
-                .opacity(primaryText.isEmpty ? 0.50 : 1.0)
             }
-            .frame(height: 26)
+            .frame(height: 28)
+        }
+        .onAppear {
+            ScribbleRecognitionEngine.shared.warmUpIfNeeded()
         }
         .onDisappear {
+            recognitionTimer?.invalidate()
+            recognitionTimer = nil
+            recognitionGeneration += 1
+            isRecognizing = false
+            lastInstantSnapshot = nil
+            ScribbleRecognitionEngine.shared.cancelPendingRecognition()
             NotchViewModel.shared?.setHoveringInteractiveScrollZone(false)
+            NotchViewModel.shared?.endControlInteraction(delay: 0.0)
         }
     }
 
@@ -236,32 +213,26 @@ struct ScribbleCanvasView: View {
 
     @ViewBuilder
     private func candidateButton(_ candidate: ScribbleCandidate) -> some View {
-        Button(action: {
-            commitCandidate(candidate.text)
-        }) {
-            HStack(spacing: 3) {
-                Text(candidate.text)
-                    .font(.system(size: candidate.isSymbolMatch ? 13 : 11.5, weight: .bold))
-                    .foregroundStyle(candidate.isSymbolMatch ? Color.cyan : Color.white)
+        let isTopCandidate = (candidates.first?.id == candidate.id)
+        let role: AppleTintedCapsuleRole = candidate.isSymbolMatch
+            ? .custom(.cyan)
+            : (isTopCandidate ? .primary : .neutral)
 
+        AppleTintedCapsuleCustomButton(
+            title: candidate.text,
+            role: role,
+            size: .mini,
+            fillsWidth: false,
+            hasLeadingIcon: candidate.isSymbolMatch,
+            leadingIcon: {
                 if candidate.isSymbolMatch {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 7.5, weight: .bold))
-                        .foregroundStyle(Color.cyan.opacity(0.80))
+                        .font(.system(size: 8.5, weight: .bold))
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule()
-                    .fill(Color.white.opacity(0.12))
-                    .overlay(
-                        Capsule()
-                            .stroke(candidate.isSymbolMatch ? Color.cyan.opacity(0.40) : Color.white.opacity(0.18), lineWidth: 0.75)
-                    )
-            )
+        ) {
+            commitCandidate(candidate.text)
         }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Recognition & Execution
@@ -284,7 +255,11 @@ struct ScribbleCanvasView: View {
         isRecognizing = true
         recognitionGeneration += 1
         let generation = recognitionGeneration
-        ScribbleRecognitionEngine.shared.recognize(strokes: strokes, canvasSize: canvasSize) { results in
+        ScribbleRecognitionEngine.shared.recognize(
+            strokes: strokes,
+            canvasSize: canvasSize,
+            precomputed: lastInstantSnapshot
+        ) { results in
             guard generation == self.recognitionGeneration else { return }
             self.isRecognizing = false
             self.candidates = results
@@ -320,10 +295,16 @@ struct ScribbleCanvasView: View {
             strokes.removeLast()
             if strokes.isEmpty {
                 candidates = []
+                lastInstantSnapshot = nil
+                recognitionTimer?.invalidate()
+                recognitionTimer = nil
+                isRecognizing = false
+                ScribbleRecognitionEngine.shared.cancelPendingRecognition()
             } else {
-                let instant = ScribbleRecognitionEngine.shared.recognizeInstant(strokes: strokes, canvasSize: canvasSize)
-                if !instant.isEmpty {
-                    candidates = instant
+                let instant = ScribbleRecognitionEngine.shared.recognizeInstantDetailed(strokes: strokes, canvasSize: canvasSize)
+                lastInstantSnapshot = instant
+                if !instant.candidates.isEmpty {
+                    candidates = instant.candidates
                 }
                 scheduleRecognition()
             }
@@ -343,9 +324,11 @@ struct ScribbleCanvasView: View {
         isDrawing = false
         recognitionGeneration += 1
         isRecognizing = false
+        lastInstantSnapshot = nil
         candidates = []
         recognitionTimer?.invalidate()
         recognitionTimer = nil
+        ScribbleRecognitionEngine.shared.cancelPendingRecognition()
     }
 }
 
@@ -365,6 +348,8 @@ struct ScribbleNativeInkCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ScribbleInkNSView, context: Context) {
+        nsView.onDrawingStarted = onDrawingStarted
+        nsView.onStrokeCompleted = onStrokeCompleted
         nsView.syncStrokes(strokes)
     }
 }
@@ -378,6 +363,10 @@ final class ScribbleInkNSView: NSView {
     private var strokes: [ScribbleStroke] = []
     private var activeStroke: ScribbleStroke?
     private var trackingArea: NSTrackingArea?
+    private var completedCacheImage: CGImage?
+    private var cachedBoundsSize: CGSize = .zero
+    private var cachedScale: CGFloat = 0
+    private var cachedCompletedStrokeCount: Int = -1
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -395,10 +384,27 @@ final class ScribbleInkNSView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            if activeStroke != nil {
+                activeStroke = nil
+                NotchViewModel.shared?.endControlInteraction(delay: 0.0)
+            }
+            NotchViewModel.shared?.setHoveringInteractiveScrollZone(false)
+        }
+    }
+
+    private func invalidateCompletedCache() {
+        completedCacheImage = nil
+        cachedCompletedStrokeCount = -1
+    }
+
     func syncStrokes(_ newStrokes: [ScribbleStroke]) {
         guard activeStroke == nil else { return }
         if strokes != newStrokes {
             strokes = newStrokes
+            invalidateCompletedCache()
             needsDisplay = true
         }
     }
@@ -451,6 +457,9 @@ final class ScribbleInkNSView: NSView {
         let loc = convert(event.locationInWindow, from: nil)
         let clampedX = max(0, min(bounds.width, loc.x))
         let clampedY = max(0, min(bounds.height, loc.y))
+        if let last = stroke.points.last, hypot(clampedX - last.location.x, clampedY - last.location.y) < 2.0 {
+            return
+        }
         let pt = ScribblePoint(location: CGPoint(x: clampedX, y: clampedY), timestamp: Date().timeIntervalSinceReferenceDate)
 
         stroke.points.append(pt)
@@ -469,6 +478,7 @@ final class ScribbleInkNSView: NSView {
         stroke.points.append(pt)
         strokes.append(stroke)
         activeStroke = nil
+        invalidateCompletedCache()
         needsDisplay = true
 
         NotchViewModel.shared?.endControlInteraction(delay: 0.15)
@@ -479,28 +489,79 @@ final class ScribbleInkNSView: NSView {
         onStrokeCompleted?(strokes, bounds.size)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    private func ensureCompletedCacheImage() -> CGImage? {
+        let viewSize = bounds.size
+        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        if let cache = completedCacheImage,
+           cachedBoundsSize == viewSize,
+           cachedScale == scale,
+           cachedCompletedStrokeCount == strokes.count {
+            return cache
+        }
+        guard viewSize.width > 1, viewSize.height > 1 else { return nil }
 
-        // 1. Dotted Baseline (Apple Watch Scribble guide)
-        let baselineY = bounds.height * 0.70
+        let pxW = max(1, Int(ceil(viewSize.width * scale)))
+        let pxH = max(1, Int(ceil(viewSize.height * scale)))
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        ctx.translateBy(x: 0, y: CGFloat(pxH))
+        ctx.scaleBy(x: scale, y: -scale)
+
+        drawBaseline(in: ctx, size: viewSize)
+        for stroke in strokes {
+            renderStroke(stroke, in: ctx)
+        }
+
+        let image = ctx.makeImage()
+        completedCacheImage = image
+        cachedBoundsSize = viewSize
+        cachedScale = scale
+        cachedCompletedStrokeCount = strokes.count
+        return image
+    }
+
+    private func drawBaseline(in ctx: CGContext, size: CGSize) {
+        let baselineY = size.height * 0.70
         ctx.saveGState()
         ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.10).cgColor)
         ctx.setLineWidth(1.0)
         let dashes: [CGFloat] = [4.0, 4.0]
         ctx.setLineDash(phase: 0, lengths: dashes)
         ctx.move(to: CGPoint(x: 16.0, y: baselineY))
-        ctx.addLine(to: CGPoint(x: bounds.width - 16.0, y: baselineY))
+        ctx.addLine(to: CGPoint(x: size.width - 16.0, y: baselineY))
         ctx.strokePath()
         ctx.restoreGState()
+    }
 
-        // 2. Render completed strokes
-        for stroke in strokes {
-            renderStroke(stroke, in: ctx)
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        if let cache = ensureCompletedCacheImage() {
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(cache, in: bounds)
+            ctx.restoreGState()
+        } else {
+            drawBaseline(in: ctx, size: bounds.size)
+            for stroke in strokes {
+                renderStroke(stroke, in: ctx)
+            }
         }
 
-        // 3. Render active stroke
+        // Render only active stroke on top of cached completed strokes
         if let active = activeStroke {
             renderStroke(active, in: ctx)
         }

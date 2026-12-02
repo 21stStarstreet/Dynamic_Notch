@@ -142,9 +142,6 @@ struct AccessibilityPermissionAlertView: View {
     let onGrant: () -> Void
     let onDismiss: () -> Void
 
-    @State private var isHoveringGrant: Bool = false
-    @State private var isHoveringDismiss: Bool = false
-
     private let spotifyGreen = Color(red: 0.114, green: 0.843, blue: 0.376)
 
     private var isTurkish: Bool {
@@ -200,84 +197,23 @@ struct AccessibilityPermissionAlertView: View {
             .padding(.horizontal, 8)
             .padding(.bottom, 14)
 
-            // Row 3: Action Buttons Side by Side (İzin Ver + Vazgeç)
+            // Row 3: Action Buttons Side by Side (Vazgeç + İzin Ver)
             HStack(spacing: 10) {
-
-                // Primary Action Button: "İzin Ver" (Spotify Green Capsule)
-                Button {
-                    NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                    onGrant()
-                } label: {
-                    Text(grantButtonText)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: isHoveringGrant
-                                            ? [Color(red: 0.20, green: 0.94, blue: 0.46), Color(red: 0.12, green: 0.86, blue: 0.38)]
-                                            : [Color(red: 0.18, green: 0.88, blue: 0.42), spotifyGreen],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(Color.white.opacity(0.35), lineWidth: 0.8)
-                                )
-                                .shadow(
-                                    color: spotifyGreen.opacity(isHoveringGrant ? 0.45 : 0.22),
-                                    radius: isHoveringGrant ? 7 : 3,
-                                    x: 0,
-                                    y: 2
-                                )
-                        )
-                        .scaleEffect(isHoveringGrant ? 1.025 : 1.0)
-                        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHoveringGrant)
-                }
-                .buttonStyle(.plain)
-                .onHover { isHoveringGrant = $0 }
-
-                // Secondary Action Button: "Vazgeç" (Apple Gray / Liquid Glass Capsule)
-                Button {
-                    NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                AppleTintedCapsuleButton(
+                    title: dismissButtonText,
+                    role: .neutral,
+                    size: .standard
+                ) {
                     onDismiss()
-                } label: {
-                    Text(dismissButtonText)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(isHoveringDismiss ? 1.0 : 0.88))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: isHoveringDismiss
-                                            ? [Color.white.opacity(0.24), Color.white.opacity(0.16)]
-                                            : [Color.white.opacity(0.16), Color.white.opacity(0.09)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(Color.white.opacity(isHoveringDismiss ? 0.30 : 0.16), lineWidth: 0.8)
-                                )
-                                .shadow(
-                                    color: Color.black.opacity(isHoveringDismiss ? 0.35 : 0.20),
-                                    radius: isHoveringDismiss ? 6 : 3,
-                                    x: 0,
-                                    y: 2
-                                )
-                        )
-                        .scaleEffect(isHoveringDismiss ? 1.025 : 1.0)
-                        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHoveringDismiss)
                 }
-                .buttonStyle(.plain)
-                .onHover { isHoveringDismiss = $0 }
+
+                AppleTintedCapsuleButton(
+                    title: grantButtonText,
+                    role: .custom(spotifyGreen),
+                    size: .standard
+                ) {
+                    onGrant()
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

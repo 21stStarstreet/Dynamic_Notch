@@ -36,18 +36,24 @@ struct NotchSizeCalculator {
 
     static let maxScreenFraction: CGFloat = 0.60
 
-    private static let titleFont    = NSFont.systemFont(ofSize: 13, weight: .semibold)
-    private static let mediumFont   = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-    private static let subtitleFont = NSFont.systemFont(ofSize: 11, weight: .medium)
-    private static let badgeFont    = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .bold)
+    private static let titleFont         = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let mediumFont        = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+    private static let hudHeaderFont     = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let subtitleFont      = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private static let calendarBadgeFont = NSFont.systemFont(ofSize: 11, weight: .bold)
+    private static let badgeFont         = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .bold)
 
     // MARK: - Public API
 
     static func dynamicSize(
         for content: NotchState.ContentType,
-        screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]
+        screen: NSScreen? = nil
     ) -> CGSize {
+        let screen = screen ?? ScreenHelper.targetScreen
         let isFloating      = NotchPositionCalculator.isFloatingCapsule(for: screen)
+        if isFloating {
+            return floatingExpandedSize(for: content, screen: screen)
+        }
         let baseNotchWidth  = NotchPositionCalculator.notchBaseWidth(for: screen)
         let compactWidth    = NotchPositionCalculator.compactFrame(for: screen).width
         let maxWidth        = screen.frame.width * maxScreenFraction
@@ -87,20 +93,20 @@ struct NotchSizeCalculator {
             hPadding = 48.0
             minWidth = max(baseNotchWidth + 60.0, 370.0)
         } else if case .calendarEvent = content {
-            hPadding = 48.0
-            minWidth = max(baseNotchWidth + 60.0, 360.0)
+            hPadding = 56.0
+            minWidth = max(baseNotchWidth + 60.0, 380.0)
         } else if case .calendarAlert = content {
             hPadding = 52.0
             minWidth = max(baseNotchWidth + 50.0, 330.0)
         } else if case .hotspot = content {
-            hPadding = 48.0
-            minWidth = max(baseNotchWidth + 60.0, 360.0)
+            hPadding = 56.0
+            minWidth = max(baseNotchWidth + 56.0, 360.0)
         } else if case .hotspotLowBattery = content {
             hPadding = 52.0
             minWidth = max(baseNotchWidth + 50.0, 330.0)
         } else if case .noInternet = content {
-            hPadding = 54.0
-            minWidth = max(baseNotchWidth + 50.0, 320.0)
+            hPadding = 56.0
+            minWidth = max(baseNotchWidth + 56.0, 344.0)
         } else if case .quickNote = content {
             hPadding = 48.0
             minWidth = max(baseNotchWidth + 60.0, 380.0)
@@ -109,7 +115,7 @@ struct NotchSizeCalculator {
             minWidth = max(baseNotchWidth + 50.0, 300.0)
         } else if case .quickReminder = content {
             hPadding = 48.0
-            minWidth = max(baseNotchWidth + 60.0, 380.0)
+            minWidth = max(baseNotchWidth + 60.0, 416.0)
         } else if case .quickReminderSaved = content {
             hPadding = 52.0
             minWidth = max(baseNotchWidth + 50.0, 300.0)
@@ -121,7 +127,7 @@ struct NotchSizeCalculator {
             minWidth = max(baseNotchWidth + 54.0, item.trimmedOutput != nil ? 356.0 : 300.0)
         } else if case .scribble = content {
             hPadding = 30.0
-            minWidth = max(baseNotchWidth + 60.0, 380.0)
+            minWidth = max(baseNotchWidth + 60.0, 440.0)
         } else if case .accessibilityPermissionRequired = content {
             hPadding = 0.0
             minWidth = max(baseNotchWidth + 40.0, 276.0)
@@ -168,18 +174,197 @@ struct NotchSizeCalculator {
         return CGSize(width: ceil(clampedWidth), height: ceil(totalHeight))
     }
 
-    /// Expanded size when the user hovers over the notch while no active alert/media is playing.
-    static func standbyExpandedSize(
-        screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]
+    /// Expanded sizing tailored exclusively for Floating Island mode (zero top cutout clearance,
+    /// symmetric vertical/horizontal edge margins matching `NotchContainerView`).
+    private static func floatingExpandedSize(
+        for content: NotchState.ContentType,
+        screen: NSScreen
     ) -> CGSize {
-        let isFloating      = NotchPositionCalculator.isFloatingCapsule(for: screen)
-        let compactWidth    = NotchPositionCalculator.idleFrame(for: screen).width
-        let topCutoutHeight = isFloating ? 14.0 : NotchPositionCalculator.effectiveNotchHeight(for: screen)
-        let targetWidth     = max(compactWidth + 60.0, 356.0)
-        return CGSize(
-            width: ceil(targetWidth),
-            height: ceil(66.0 + topCutoutHeight)
-        )
+        let maxWidth = screen.frame.width * maxScreenFraction
+        let width: CGFloat
+        let height: CGFloat
+
+        switch content {
+        case .welcomeGreeting:
+            return CGSize(width: 320.0, height: 100.0)
+
+        case .emptySquareMenu:
+            let metrics = QuickActionMenuGeometryEngine.calculate(screen: screen)
+            let canvasMaxWidth = NotchPositionCalculator.fixedCanvasFrame(for: screen).width - 8.0
+            let effectiveMaxWidth = min(canvasMaxWidth, screen.frame.width * 0.70)
+            let clampedWidth = min(effectiveMaxWidth, metrics.totalBodyWidth)
+            return CGSize(width: ceil(clampedWidth), height: ceil(metrics.floatingBodyHeight))
+
+        case .cameraMirror:
+            return CGSize(width: 440.0, height: 328.0)
+
+        case .clipboard(let items):
+            let internalH: CGFloat = items.isEmpty ? 148.0 : (items.count == 1 ? 156.0 : 196.0)
+            width = min(maxWidth, max(380.0, 428.0 + 32.0))
+            height = internalH + 32.0
+
+        case .nowPlaying:
+            let baseRaw: CGFloat = 354.0
+            let hPadding: CGFloat = 32.0
+            let baseHeight: CGFloat = 126.0
+            if NowPlayingViewModel.shared.isLyricsExpanded {
+                height = baseHeight + 140.0
+            } else if NowPlayingViewModel.shared.isAudioRouteExpanded {
+                let deviceCount = max(1, AudioDeviceManager.shared.outputDevices.count)
+                let drawerHeight = min(CGFloat(deviceCount) * 38.0 + 48.0, 190.0)
+                height = baseHeight + drawerHeight
+            } else if NowPlayingViewModel.shared.isVolumeExpanded {
+                height = baseHeight + 70.0
+            } else {
+                height = baseHeight
+            }
+            width = min(maxWidth, max(348.0, baseRaw + hPadding))
+
+        case .screenshot:
+            width = min(maxWidth, 280.0)
+            height = 234.0
+
+        case .bluetoothConnected(let name):
+            if AirPodsModel(deviceName: name).supportsFullAnimation {
+                width = min(maxWidth, 304.0)
+                height = 224.0
+            } else {
+                let (rawW, _) = intrinsicSize(for: content, screen: screen)
+                width = min(maxWidth, max(248.0, rawW + 28.0))
+                height = 60.0
+            }
+
+        case .timer:
+            width = min(maxWidth, 328.0)
+            height = 72.0
+
+        case .timerSetup:
+            width = min(maxWidth, 328.0)
+            height = 82.0
+
+        case .scribble:
+            width = min(maxWidth, 440.0)
+            height = 193.0
+
+        case .quickNote:
+            width = min(maxWidth, 380.0)
+            height = 158.0
+
+        case .quickReminder:
+            width = min(maxWidth, 444.0)
+            height = 144.0
+
+        case .noInternet:
+            width = min(maxWidth, 380.0)
+            height = 116.0
+
+        case .shelf:
+            let itemCount = ShelfManager.shared.items.count
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(360.0, rawW + 24.0))
+            height = itemCount == 0 ? 106.0 : 146.0
+
+        case .externalDrive(let drives):
+            let count = max(1, drives.count)
+            let rawW: CGFloat = count > 1 ? 380.0 : 360.0
+            width = min(maxWidth, max(370.0, rawW + 30.0))
+            height = min(CGFloat(count) * 56.0 + 22.0 + 30.0, 248.0)
+
+        case .hotspot:
+            let (rawW, bodyH) = intrinsicSize(for: content, screen: screen)
+            let contentH = bodyH - 24.0
+            width = min(maxWidth, max(384.0, rawW + 28.0))
+            height = contentH + 28.0
+
+        case .calendarEvent:
+            let (rawW, bodyH) = intrinsicSize(for: content, screen: screen)
+            let contentH = bodyH - 24.0
+            width = min(maxWidth, max(376.0, rawW + 28.0))
+            height = contentH + 28.0
+
+        case .accessibilityPermissionRequired:
+            width = min(maxWidth, 276.0)
+            height = 188.0
+
+        case .spotifyAuthorized:
+            width = min(maxWidth, 220.0)
+            height = 86.0
+
+        case .onboarding:
+            let (rawW, bodyH) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(340.0, rawW))
+            height = bodyH + 4.0
+
+        case .volumeChange, .muted:
+            let (rawW, routeBodyH) = intrinsicSize(for: content, screen: screen)
+            if VolumeHUDViewModel.shared.isAudioRouteExpanded {
+                width = min(maxWidth, rawW + 30.0)
+                height = routeBodyH + 8.0
+            } else {
+                width = min(maxWidth, max(250.0, rawW + 28.0))
+                height = 72.0
+            }
+
+        case .brightnessChange, .keyboardBrightnessChange:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(250.0, rawW + 28.0))
+            height = 68.0
+
+        case .download(_, let all):
+            let (rawW, bodyH) = intrinsicSize(for: content, screen: screen)
+            let count = max(1, all.count)
+            width = min(maxWidth, max(280.0, rawW + 28.0))
+            height = count <= 1 ? 68.0 : (bodyH - 18.0 + 28.0)
+
+        case .batteryCharging:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(236.0, rawW + 28.0))
+            height = 58.0
+
+        case .batteryFull:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(256.0, rawW + 28.0))
+            height = 60.0
+
+        case .batteryLow:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(296.0, rawW + 28.0))
+            height = 70.0
+
+        case .focusChanged:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(248.0, rawW + 28.0))
+            height = 58.0
+
+        case .screenRecording:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(308.0, rawW + 28.0))
+            height = 60.0
+
+        case .calendarAlert, .hotspotLowBattery:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(310.0, rawW + 28.0))
+            height = 64.0
+
+        case .shortcutCompleted(let item):
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(item.trimmedOutput != nil ? 344.0 : 288.0, rawW + 28.0))
+            height = item.trimmedOutput != nil ? 88.0 : 60.0
+
+        case .bluetoothDisconnected,
+             .wifiConnected,
+             .wifiDisconnected,
+             .vpnConnected,
+             .externalDriveEjected,
+             .quickNoteSaved,
+             .quickReminderSaved,
+             .shortcutRunning:
+            let (rawW, _) = intrinsicSize(for: content, screen: screen)
+            width = min(maxWidth, max(248.0, rawW + 28.0))
+            height = 60.0
+        }
+
+        return CGSize(width: ceil(width), height: ceil(height))
     }
 
     // MARK: - Per-Content Proportional Layout
@@ -331,15 +516,14 @@ struct NotchSizeCalculator {
                 let routeBodyHeight = min(max(108.0, rightPaneHeight) + 22.0, 180.0)
                 return (510, routeBodyHeight)
             }
-            let deviceFont   = NSFont.systemFont(ofSize: 12, weight: .medium)
             let deviceName   = VolumeObserver.currentOutputDeviceName
             let headerWidth: CGFloat
             if vol <= 0.005 {
-                let mutedW = measureText("Sessize Alındı", font: deviceFont)
+                let mutedW = measureText("Sessize Alındı", font: hudHeaderFont)
                 let subW   = measureText(deviceName, font: subtitleFont)
                 headerWidth = min(mutedW + 10 + subW, 250)
             } else {
-                headerWidth = min(measureText(deviceName, font: deviceFont), 250)
+                headerWidth = min(measureText(deviceName, font: hudHeaderFont), 250)
             }
             let bottomRowW: CGFloat = 22 + 10 + 140 + 10 + 28 // 210pt
             let raw = max(headerWidth + 28, bottomRowW)
@@ -348,7 +532,6 @@ struct NotchSizeCalculator {
         // ── Brightness HUD (Apple-grade screen header + icon/progress/level) ────────
         // Height: 52pt below cutout (2-row layout). Width dynamically adapts to screen name.
         case .brightnessChange:
-            let screenFont = NSFont.systemFont(ofSize: 12, weight: .medium)
             let rawName = NSScreen.main?.localizedName ?? "Ekran Parlaklığı"
             let screenName: String = {
                 if rawName.isEmpty || rawName.lowercased().contains("built-in") {
@@ -356,7 +539,7 @@ struct NotchSizeCalculator {
                 }
                 return rawName
             }()
-            let headerWidth = min(measureText(screenName, font: screenFont), 250)
+            let headerWidth = min(measureText(screenName, font: hudHeaderFont), 250)
             let bottomRowW: CGFloat = 22 + 10 + 140 + 10 + 28 // 210pt
             let raw = max(headerWidth, bottomRowW)
             return (raw, 56)
@@ -364,10 +547,9 @@ struct NotchSizeCalculator {
         // ── Keyboard Brightness HUD (Apple-grade keyboard header + icon/progress/level) ──
         // Height: 56pt below cutout (2-row layout). Width adapts to localized header.
         case .keyboardBrightnessChange:
-            let titleFont = NSFont.systemFont(ofSize: 12, weight: .medium)
             let isTurkish = Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
             let title = isTurkish ? "Klavye Aydınlatması" : "Keyboard Brightness"
-            let headerWidth = min(measureText(title, font: titleFont), 250)
+            let headerWidth = min(measureText(title, font: hudHeaderFont), 250)
             let bottomRowW: CGFloat = 22 + 10 + 140 + 10 + 28 // 210pt
             let raw = max(headerWidth, bottomRowW)
             return (raw, 56)
@@ -375,7 +557,7 @@ struct NotchSizeCalculator {
         // ── Screen Recording Live Activity ──────────────────────────────────────────
         // Height: 48pt below cutout.
         case .screenRecording:
-            return (280, 48)
+            return (308, 48)
 
         // ── Timer Live Activity ─────────────────────────────────────────────────────
         // Height: 80pt below cutout (12pt top margin + 56pt content + 12pt bottom margin).
@@ -386,25 +568,23 @@ struct NotchSizeCalculator {
             return (296, 64)
 
         // ── No Internet Connection System Alert ─────────────────────────────────────
-        // Height: 72pt below cutout. Symmetrical 3-column layout with stacked action buttons on right.
-        // Proportional margins: 15pt wall side distance, 15pt bottom margin, 7pt top clearance.
-        // Body height = 7pt top + 50pt content + 15pt bottom = 72pt.
+        // Height: 112pt below cutout (10pt top clearance + 88pt content + 14pt bottom margin).
+        // Concentric 32pt bottom radius, 14pt margins on left/right/bottom -> 18pt (36pt capsule).
         case .noInternet:
-            return (320, 72)
+            return (352, 112)
 
         // ── Quick Note Composer ───────────────────────────────────────────────────
         // Height: 148pt below cutout (7pt top margin + 126pt content + 14pt concentric bottom margin).
         // Perfectly proportional, eliminating bottom excess while keeping smooth 20pt corner radius.
         case .quickNote:
-            return (352, 148)
+            return (352, 150)
 
         // ── Scribble Handwriting Canvas ───────────────────────────────────────────
-        // Height: 176pt below cutout (6pt top clearance + 155pt content + 15pt bottom margin).
-        // Concentric equidistant margins: exactly 15pt to side borders and 15pt to bottom border.
+        // Height: 180pt below cutout (182pt floating) to give 28pt mini capsules clear breathing room.
         case .scribble:
             let isFloating = NotchPositionCalculator.isFloatingCapsule(for: screen)
-            let bodyH: CGFloat = isFloating ? 180.0 : 176.0
-            return (350, bodyH)
+            let bodyH: CGFloat = isFloating ? 182.0 : 180.0
+            return (410, bodyH)
 
         // ── Quick Note Saved HUD ──────────────────────────────────────────────────
         // Height: 52pt below cutout (standard system HUD).
@@ -414,10 +594,9 @@ struct NotchSizeCalculator {
             return (raw, 52)
 
         // ── Quick Reminder Composer ───────────────────────────────────────────────
-        // Height: 132pt below cutout (7pt top margin + 112pt content + 13pt concentric bottom margin).
-        // Perfectly proportional, eliminating bottom excess while keeping smooth 20pt corner radius.
+        // Height: 136pt below cutout (7pt top margin + 116pt content + 13pt concentric bottom margin).
         case .quickReminder:
-            return (368, 132)
+            return (416, 136)
 
         // ── Quick Reminder Saved HUD ──────────────────────────────────────────────
         // Height: 52pt below cutout (standard system HUD).
@@ -429,14 +608,14 @@ struct NotchSizeCalculator {
         // ── Shortcuts Live Activity & Completion HUD ──────────────────────────────
         case .shortcutRunning(let item):
             let titleW = measureText(item.name, font: titleFont)
-            let raw = max(276.0, min(titleW + 148.0, 360.0))
+            let raw = max(296.0, min(titleW + 168.0, 380.0))
             return (raw, 52)
 
         case .shortcutCompleted(let item):
             let titleW = measureText(item.name, font: titleFont)
             if let output = item.trimmedOutput {
                 let outW = measureText(String(output.prefix(52)), font: subtitleFont)
-                let raw = max(316.0, min(max(titleW + 170.0, outW + 64.0), 400.0))
+                let raw = max(336.0, min(max(titleW + 178.0, outW + 96.0), 424.0))
                 return (raw, 84)
             }
             let raw = max(260.0, min(titleW + 124.0, 360.0))
@@ -446,7 +625,7 @@ struct NotchSizeCalculator {
         // Height: 180pt below cutout. Symmetrical squarish Apple card (~1.25:1 aspect ratio)
         // with concentric 26pt corners and snug, balanced 16pt bottom margin.
         case .accessibilityPermissionRequired:
-            return (276, 180)
+            return (276, 184)
 
         // ── Spotify Authorized Success Checkmark HUD ──────────────────────────────
         // Height: 86pt below cutout. Symmetrical Apple-grade animated vector checkmark HUD,
@@ -517,7 +696,7 @@ struct NotchSizeCalculator {
         case .externalDrive(let drives):
             let count = max(1, drives.count)
             let rowHeight: CGFloat = 56.0
-            let headerHeight: CGFloat = 22.0
+            let headerHeight: CGFloat = 24.0
             let bodyHeight = min(CGFloat(count) * rowHeight + headerHeight + 22.0, 240.0)
             let rawWidth: CGFloat = count > 1 ? 380.0 : 360.0
             return (rawWidth, bodyHeight)
@@ -534,28 +713,29 @@ struct NotchSizeCalculator {
             if event.isPlaceholder {
                 let titleW = measureText(event.title, font: titleFont)
                 let noteW = measureText(event.notes ?? "", font: subtitleFont) + 28.0
-                let rawWidth = max(372.0, min(max(titleW, noteW) + 56.0, 440.0))
-                return (rawWidth, 124.0)
+                let rawWidth = max(348.0, min(max(titleW, noteW) + 56.0, 396.0))
+                return (rawWidth, 144.0)
             }
             let hasNext = (CalendarManager.shared.nextItem(after: event) != nil)
-            let bodyHeight: CGFloat = hasNext ? 146.0 : 122.0
+            let bodyHeight: CGFloat = hasNext ? 182.0 : 144.0
             let titleW = measureText(event.title, font: titleFont)
-            let badgeFont = NSFont.systemFont(ofSize: 11, weight: .bold)
-            let headerW = measureText(event.calendarTitle, font: subtitleFont) + measureText(event.statusBadgeText, font: badgeFont) + 48.0
-            let rawWidth = max(360.0, min(max(titleW + 90.0, headerW), 440.0))
+            let headerW = measureText(event.calendarTitle, font: subtitleFont) + measureText(event.statusBadgeText, font: calendarBadgeFont) + 48.0
+            let rawWidth = max(348.0, min(max(titleW + 84.0, headerW), 396.0))
             return (rawWidth, bodyHeight)
 
         // ── Calendar Event Alert (Transient HUD) ───────────────────────────────────
         case .calendarAlert(let event):
             let titleW = measureText(event.title, font: titleFont)
-            let raw = max(310.0, min(titleW + 150.0, 390.0))
+            let raw = max(330.0, min(titleW + 172.0, 412.0))
             return (raw, 56)
 
         // ── Personal Hotspot Live Activity Card ────────────────────────────────────
+        // Height: 158pt below cutout (10pt top + 134pt content + 14pt bottom).
+        // Concentric 32pt bottom radius, 14pt margins on sides/bottom -> 18pt (36pt capsule).
         case .hotspot(let hotspot):
             let nameW = measureText(hotspot.deviceName, font: mediumFont)
-            let rawWidth = max(360.0, min(nameW + 170.0, 430.0))
-            return (rawWidth, 142)
+            let rawWidth = max(356.0, min(nameW + 190.0, 412.0))
+            return (rawWidth, 158)
 
         // ── Personal Hotspot Low Battery Alert (Transient HUD) ────────────────────
         case .hotspotLowBattery(let hotspot):
@@ -583,164 +763,5 @@ struct NotchSizeCalculator {
         guard !text.isEmpty else { return 0 }
         let attrs: [NSAttributedString.Key: Any] = [.font: font]
         return ceil((text as NSString).size(withAttributes: attrs).width)
-    }
-}
-
-// MARK: - Quick Action Menu / iOS 26 Control Center Geometry Engine (Concentric Dynamic Bounds)
-
-@MainActor
-struct QuickActionMenuMetrics {
-    let cellSize: CGFloat
-    let gridSpacing: CGFloat
-    let columnCount: Int
-    let rowCount: Int
-    let gridWidth: CGFloat
-    let gridViewportWidth: CGFloat
-    let needsHorizontalScroll: Bool
-    let gridContentHeight: CGFloat
-    let gridViewportHeight: CGFloat
-    let needsVerticalScroll: Bool
-    let horizontalInnerPadding: CGFloat
-    let headerAreaHeight: CGFloat
-    let bottomInnerPadding: CGFloat
-    let outerBottomCornerRadius: CGFloat
-    let boxSize: CGFloat // Legacy alias for spaces subpanel width/height
-    let bodyWidth: CGFloat
-    let horizontalPadding: CGFloat
-    let topCutoutHeight: CGFloat
-    let usesNotchLevelToolbar: Bool
-    let topClearanceBelowCutout: CGFloat
-    let floatingTopPadding: CGFloat
-    let bottomPadding: CGFloat
-    let totalBodyWidth: CGFloat
-    let totalBodyHeight: CGFloat
-    let floatingBodyHeight: CGFloat
-
-    var totalPanelHeight: CGFloat {
-        topCutoutHeight + totalBodyHeight
-    }
-}
-
-@MainActor
-struct QuickActionMenuGeometryEngine {
-
-    /// iOS 26 1x1 cell dimension (56 x 56 pt) & 10pt grid spacing.
-    static let standardCellSize: CGFloat = 56.0
-    static let gridSpacing: CGFloat = 10.0
-    static let baseColumnCount: Int = 6
-    static let minimumGridWidth: CGFloat = CGFloat(baseColumnCount) * standardCellSize + CGFloat(baseColumnCount - 1) * gridSpacing // 386.0 pt
-    static let innerSideMargin: CGFloat = 16.0
-    static let outerBottomCornerRadius: CGFloat = 40.0 // 24pt (2x2 corner) + 16pt inset = exact concentricity
-
-    /// Standard Apple Control Center squircle icon dimension (kept for catalog compatibility)
-    static let standardIconSize: CGFloat = 46.0
-
-    /// Computes full dynamic geometry, margins, and proportional spacing using the active target screen.
-    static func calculate(
-        itemCount: Int = 8,
-        pageCount: Int = 1
-    ) -> QuickActionMenuMetrics {
-        calculate(screen: ScreenHelper.targetScreen, itemCount: itemCount, pageCount: pageCount)
-    }
-
-    /// Computes full dynamic geometry, margins, and proportional spacing for an explicit screen.
-    static func calculate(
-        screen: NSScreen,
-        itemCount: Int = 8,
-        pageCount: Int = 1
-    ) -> QuickActionMenuMetrics {
-        let isFloating = NotchPositionCalculator.isFloatingCapsule(for: screen)
-        let manager = ControlCenterManager.shared
-        let viewModel = NotchViewModel.shared
-        let isShowingSpaces = viewModel?.isShowingSpacesSubpanel ?? false
-        let isShowingCatalog = manager.isCatalogPresented
-        let isEditMode = manager.isEditMode
-
-        let topEarRadius: CGFloat = 14.0
-        let topCutoutHeight: CGFloat = isFloating ? 0.0 : NotchPositionCalculator.effectiveNotchHeight(for: screen)
-        let usesNotchLevelToolbar: Bool = !isFloating && !isEditMode && !isShowingCatalog && !isShowingSpaces
-        let topClearanceBelowCutout: CGFloat = isFloating ? 12.0 : (usesNotchLevelToolbar ? 6.0 : 8.0)
-        let headerBarHeight: CGFloat = usesNotchLevelToolbar ? 0.0 : (isEditMode ? 32.0 : 26.0)
-        let headerBottomSpacing: CGFloat = usesNotchLevelToolbar ? 0.0 : 6.0
-        let headerAreaHeight: CGFloat = topClearanceBelowCutout + headerBarHeight + headerBottomSpacing
-        let bottomInnerPadding: CGFloat = innerSideMargin // 16.0 pt
-
-        let cols = max(ControlGridLayoutEngine.minimumColumnCount, manager.occupiedColumnCount)
-        let rows = max(1, manager.occupiedRowCount)
-
-        let rawGridWidth = CGFloat(cols) * standardCellSize + CGFloat(max(0, cols - 1)) * gridSpacing
-        let rawGridHeight = CGFloat(rows) * standardCellSize + CGFloat(max(0, rows - 1)) * gridSpacing
-
-        let canvasWidth = NotchPositionCalculator.fixedCanvasFrame(for: screen).width
-        let maxPanelWidthFromScreen = min(screen.visibleFrame.width * 0.68, canvasWidth - 24.0)
-        let chromeHorizontalOverhead = (isFloating ? 0.0 : (topEarRadius * 2.0)) + (innerSideMargin * 2.0)
-        let maxGridViewportWidth = max(minimumGridWidth, floor(maxPanelWidthFromScreen - chromeHorizontalOverhead))
-
-        let cutoutHeight = isFloating ? NotchPositionCalculator.floatingTopOffset(for: screen) : NotchPositionCalculator.effectiveNotchHeight(for: screen)
-        let maxTotalHeightFromScreen = min(max(screen.visibleFrame.height * 0.56, 390.0), 540.0)
-        let maxGridViewportHeight = max(220.0, floor(maxTotalHeightFromScreen - cutoutHeight - headerAreaHeight - bottomInnerPadding))
-
-        let gridViewportWidth: CGFloat
-        let needsHorizontalScroll: Bool
-        let gridViewportHeight: CGFloat
-        let needsVerticalScroll: Bool
-        let bodyWidth: CGFloat
-        let totalBodyHeight: CGFloat
-
-        if isShowingSpaces {
-            let spacesGridW: CGFloat = 254.0
-            gridViewportWidth = spacesGridW
-            needsHorizontalScroll = false
-            gridViewportHeight = 220.0
-            needsVerticalScroll = false
-            bodyWidth = spacesGridW + (innerSideMargin * 2.0)
-            totalBodyHeight = 304.0
-        } else if isShowingCatalog {
-            let catalogBodyW = max(440.0, min(520.0, maxGridViewportWidth + (innerSideMargin * 2.0)))
-            let catalogBodyH = min(386.0, max(320.0, floor(maxTotalHeightFromScreen - cutoutHeight)))
-            gridViewportWidth = catalogBodyW - (innerSideMargin * 2.0)
-            needsHorizontalScroll = false
-            gridViewportHeight = max(240.0, catalogBodyH - headerAreaHeight - bottomInnerPadding)
-            needsVerticalScroll = false
-            bodyWidth = catalogBodyW
-            totalBodyHeight = catalogBodyH
-        } else {
-            needsHorizontalScroll = rawGridWidth > (maxGridViewportWidth + 1.0)
-            gridViewportWidth = min(rawGridWidth, maxGridViewportWidth)
-            needsVerticalScroll = rawGridHeight > (maxGridViewportHeight + 1.0)
-            gridViewportHeight = min(rawGridHeight, maxGridViewportHeight)
-            bodyWidth = gridViewportWidth + (innerSideMargin * 2.0)
-            totalBodyHeight = headerAreaHeight + gridViewportHeight + bottomInnerPadding
-        }
-
-        let totalWidth: CGFloat = isFloating ? bodyWidth : (bodyWidth + (topEarRadius * 2.0))
-
-        return QuickActionMenuMetrics(
-            cellSize: standardCellSize,
-            gridSpacing: gridSpacing,
-            columnCount: cols,
-            rowCount: rows,
-            gridWidth: rawGridWidth,
-            gridViewportWidth: gridViewportWidth,
-            needsHorizontalScroll: needsHorizontalScroll,
-            gridContentHeight: rawGridHeight,
-            gridViewportHeight: gridViewportHeight,
-            needsVerticalScroll: needsVerticalScroll,
-            horizontalInnerPadding: innerSideMargin,
-            headerAreaHeight: headerAreaHeight,
-            bottomInnerPadding: bottomInnerPadding,
-            outerBottomCornerRadius: outerBottomCornerRadius,
-            boxSize: bodyWidth,
-            bodyWidth: bodyWidth,
-            horizontalPadding: isFloating ? 0.0 : topEarRadius,
-            topCutoutHeight: topCutoutHeight,
-            usesNotchLevelToolbar: usesNotchLevelToolbar,
-            topClearanceBelowCutout: topClearanceBelowCutout,
-            floatingTopPadding: 0.0,
-            bottomPadding: bottomInnerPadding,
-            totalBodyWidth: totalWidth,
-            totalBodyHeight: totalBodyHeight,
-            floatingBodyHeight: totalBodyHeight
-        )
     }
 }

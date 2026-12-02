@@ -19,7 +19,7 @@
 import Foundation
 import SQLite3
 
-final class DownloadObserver: ObservableObject {
+final class DownloadObserver: ObservableObject, ObserverLifecycleManaging {
 
     @Published private(set) var activeDownloads: [DownloadItem] = []
 
@@ -34,9 +34,6 @@ final class DownloadObserver: ObservableObject {
     private var pollTimer: Timer?
     private var metadataQuery: NSMetadataQuery?
 
-    /// Tracks initial observed size for non-Safari downloads to estimate progress
-    private var observedPeakBytes: [String: Int64] = [:]
-
     /// Cached exact total sizes queried from browser databases / plists
     private var knownTotalBytes: [String: Int64] = [:]
 
@@ -46,6 +43,17 @@ final class DownloadObserver: ObservableObject {
     /// Tracks exact download start timestamps to guarantee chronological ordering (first started on top)
     private var fileStartDates: [String: Date] = [:]
 
+    private var isScanInFlight: Bool = false
+    private var needsRescan: Bool = false
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
+    private var cachedChromiumHistoryPaths: [String] = []
+    private var lastChromiumPathsRefresh: Date = .distantPast
+    private var totalBytesBackoffUntil: [String: Date] = [:]
+    private var totalBytesFailureCounts: [String: Int] = [:]
+    private var lastSafariPlistModDate: Date? = nil
+    private var cachedSafariPlistEntries: [[String: Any]] = []
+
     private struct SpeedSample {
         var lastBytes: Int64
         var lastTime: Date
@@ -54,16 +62,75 @@ final class DownloadObserver: ObservableObject {
 
     // MARK: - Init / Deinit
 
-    init() {
-        setupSpotlightQuery()
-        setupDirectoryWatcher()
-        scanDownloadsDirectory()
+    init(autoStart: Bool = true) {
+        isLifecycleStarted = autoStart
+        if autoStart {
+            startMonitoringResources()
+        }
     }
 
     deinit {
-        pollTimer?.invalidate()
-        metadataQuery?.stop()
+        stopMonitoringResources()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            startMonitoringResources()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        stopMonitoringResources()
+        if !activeDownloads.isEmpty {
+            activeDownloads = []
+        }
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            stopMonitoringResources()
+        } else if isLifecycleStarted {
+            startMonitoringResources()
+        }
+    }
+
+    private func startMonitoringResources() {
+        if metadataQuery == nil {
+            setupSpotlightQuery()
+        }
+        if directorySource == nil {
+            setupDirectoryWatcher()
+        }
+        scanDownloadsDirectory()
+    }
+
+    private func stopMonitoringResources() {
+        NotificationCenter.default.removeObserver(self)
+        let timer = pollTimer
+        let query = metadataQuery
+        pollTimer = nil
+        metadataQuery = nil
         directorySource?.cancel()
+        directorySource = nil
+        directoryFileDescriptor = -1
+        if Thread.isMainThread {
+            timer?.invalidate()
+            query?.stop()
+        } else {
+            DispatchQueue.main.async {
+                timer?.invalidate()
+                query?.stop()
+            }
+        }
     }
 
     // MARK: - Speed Calculation & Formatting
@@ -155,6 +222,7 @@ final class DownloadObserver: ObservableObject {
     }
 
     @objc private func metadataQueryUpdated() {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         scanDownloadsDirectory()
     }
 
@@ -189,53 +257,91 @@ final class DownloadObserver: ObservableObject {
     // MARK: - Scanning & Progress Calculation
 
     private func scanDownloadsDirectory() {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         downloadScanQueue.async { [weak self] in
-            guard let self, let downloadsURL = self.downloadsURL else { return }
-
-            let fm = FileManager.default
-            guard let urls = try? fm.contentsOfDirectory(
-                at: downloadsURL,
-                includingPropertiesForKeys: [.fileSizeKey, .totalFileSizeKey, .isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { return }
-
-            var items: [DownloadItem] = []
-
-            for fileURL in urls {
-                let ext = fileURL.pathExtension.lowercased()
-
-                if ext == "download" {
-                    if let safariItem = self.parseSafariDownloadBundle(at: fileURL) {
-                        items.append(safariItem)
-                    }
-                } else if ext == "crdownload" || ext == "part" {
-                    if let browserItem = self.parsePartialDownloadFile(at: fileURL) {
-                        items.append(browserItem)
-                    }
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+            if self.isScanInFlight {
+                self.needsRescan = true
+                return
+            }
+            self.isScanInFlight = true
+            self.performScanOnQueue()
+            self.isScanInFlight = false
+            if self.needsRescan {
+                self.needsRescan = false
+                self.downloadScanQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.scanDownloadsDirectory()
                 }
             }
+        }
+    }
 
-            // Clean up stale speed tracking and total byte cache entries
-            let activeIDs = Set(items.map { $0.id })
-            self.speedTracker = self.speedTracker.filter { activeIDs.contains($0.key) }
-            self.knownTotalBytes = self.knownTotalBytes.filter { activeIDs.contains($0.key) }
-            self.fileStartDates = self.fileStartDates.filter { activeIDs.contains($0.key) }
+    private func performScanOnQueue() {
+        guard let downloadsURL = self.downloadsURL else { return }
 
-            // Chronological order: The first started download is always at index 0 (top of the list)
-            items.sort { $0.startDate < $1.startDate }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: downloadsURL,
+            includingPropertiesForKeys: [.fileSizeKey, .totalFileSizeKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
 
-            DispatchQueue.main.async {
-                if self.activeDownloads != items {
-                    self.activeDownloads = items
+        var items: [DownloadItem] = []
+
+        for fileURL in urls {
+            let ext = fileURL.pathExtension.lowercased()
+
+            if ext == "download" {
+                if let safariItem = self.parseSafariDownloadBundle(at: fileURL) {
+                    items.append(safariItem)
                 }
-                self.updatePollingState(hasActiveDownloads: !items.isEmpty)
+            } else if ext == "crdownload" || ext == "part" {
+                if let browserItem = self.parsePartialDownloadFile(at: fileURL) {
+                    items.append(browserItem)
+                }
             }
+        }
+
+        // Clean up stale speed tracking and total byte cache entries strictly on downloadScanQueue
+        let activeIDs = Set(items.map { $0.id })
+        self.speedTracker = self.speedTracker.filter { activeIDs.contains($0.key) }
+        self.knownTotalBytes = self.knownTotalBytes.filter { activeIDs.contains($0.key) }
+        self.fileStartDates = self.fileStartDates.filter { activeIDs.contains($0.key) }
+        self.totalBytesBackoffUntil = self.totalBytesBackoffUntil.filter { activeIDs.contains($0.key) }
+        self.totalBytesFailureCounts = self.totalBytesFailureCounts.filter { activeIDs.contains($0.key) }
+
+        // Chronological order: The first started download is always at index 0 (top of the list)
+        items.sort { $0.startDate < $1.startDate }
+
+        DispatchQueue.main.async {
+            if self.activeDownloads != items {
+                self.activeDownloads = items
+            }
+            self.updatePollingState(hasActiveDownloads: !items.isEmpty)
         }
     }
 
     // MARK: - Browser Total Size Resolvers
 
+    private func recordTotalBytesFailure(for key: String) {
+        let count = totalBytesFailureCounts[key, default: 0] + 1
+        totalBytesFailureCounts[key] = count
+        let delays: [TimeInterval] = [2.0, 5.0, 15.0, 30.0]
+        let delay = delays[min(count - 1, delays.count - 1)]
+        totalBytesBackoffUntil[key] = Date().addingTimeInterval(delay)
+    }
+
+    private func clearTotalBytesBackoff(for key: String) {
+        totalBytesFailureCounts.removeValue(forKey: key)
+        totalBytesBackoffUntil.removeValue(forKey: key)
+    }
+
     private func getChromiumHistoryPaths() -> [String] {
+        let now = Date()
+        if !cachedChromiumHistoryPaths.isEmpty && now.timeIntervalSince(lastChromiumPathsRefresh) < 60.0 {
+            return cachedChromiumHistoryPaths
+        }
+
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let appSupport = "\(home)/Library/Application Support"
         let baseDirs = [
@@ -271,12 +377,18 @@ final class DownloadObserver: ObservableObject {
                 historyPaths.append(directHistory)
             }
         }
+        cachedChromiumHistoryPaths = historyPaths
+        lastChromiumPathsRefresh = now
         return historyPaths
     }
 
     private func queryChromiumTotalBytes(for cleanName: String, fileURL: URL) -> Int64? {
-        if let cached = knownTotalBytes[fileURL.path], cached > 0 {
+        let cacheKey = fileURL.path
+        if let cached = knownTotalBytes[cacheKey], cached > 0 {
             return cached
+        }
+        if let backoffUntil = totalBytesBackoffUntil[cacheKey], Date() < backoffUntil {
+            return nil
         }
 
         let paths = getChromiumHistoryPaths()
@@ -284,65 +396,92 @@ final class DownloadObserver: ObservableObject {
 
         for dbPath in paths {
             var db: OpaquePointer?
-            if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK {
-                sqlite3_busy_timeout(db, 50)
-                let query = """
-                SELECT total_bytes, target_path, current_path
-                FROM downloads
-                WHERE (state = 0 OR state = 1) AND total_bytes > 0
-                ORDER BY start_time DESC
-                LIMIT 15;
-                """
-                var statement: OpaquePointer?
-                if sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK {
-                    while sqlite3_step(statement) == SQLITE_ROW {
-                        let total = sqlite3_column_int64(statement, 0)
-                        let targetPathStr = sqlite3_column_text(statement, 1).flatMap { String(cString: $0) } ?? ""
-                        let currentPathStr = sqlite3_column_text(statement, 2).flatMap { String(cString: $0) } ?? ""
-
-                        let targetURL = URL(fileURLWithPath: targetPathStr)
-                        let currentURL = URL(fileURLWithPath: currentPathStr)
-
-                        if targetURL.lastPathComponent == cleanName ||
-                            currentURL.lastPathComponent == filename ||
-                            targetPathStr.contains(cleanName) ||
-                            currentPathStr.contains(cleanName) {
-                            sqlite3_finalize(statement)
-                            sqlite3_close(db)
-                            if total > 0 {
-                                knownTotalBytes[fileURL.path] = total
-                                return total
-                            }
-                            return nil
-                        }
-                    }
-                    sqlite3_finalize(statement)
+            let openStatus = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil)
+            defer {
+                if let db {
+                    sqlite3_close(db)
                 }
-                sqlite3_close(db)
+            }
+            guard openStatus == SQLITE_OK, let db else { continue }
+
+            sqlite3_busy_timeout(db, 50)
+            let query = """
+            SELECT total_bytes, target_path, current_path
+            FROM downloads
+            WHERE (state = 0 OR state = 1) AND total_bytes > 0
+            ORDER BY start_time DESC
+            LIMIT 15;
+            """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(statement) }
+
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let total = sqlite3_column_int64(statement, 0)
+                let targetPathStr = sqlite3_column_text(statement, 1).flatMap { String(cString: $0) } ?? ""
+                let currentPathStr = sqlite3_column_text(statement, 2).flatMap { String(cString: $0) } ?? ""
+
+                let targetURL = URL(fileURLWithPath: targetPathStr)
+                let currentURL = URL(fileURLWithPath: currentPathStr)
+
+                if targetURL.lastPathComponent == cleanName ||
+                    currentURL.lastPathComponent == filename ||
+                    targetPathStr.contains(cleanName) ||
+                    currentPathStr.contains(cleanName) {
+                    if total > 0 {
+                        knownTotalBytes[cacheKey] = total
+                        clearTotalBytesBackoff(for: cacheKey)
+                        return total
+                    }
+                    recordTotalBytesFailure(for: cacheKey)
+                    return nil
+                }
             }
         }
+
+        recordTotalBytesFailure(for: cacheKey)
         return nil
     }
 
-    private func querySafariDownloadsPlist(for cleanName: String) -> (downloaded: Int64, total: Int64)? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let safariPlistURL = URL(fileURLWithPath: "\(home)/Library/Safari/Downloads.plist")
-        guard let data = try? Data(contentsOf: safariPlistURL),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+    private func querySafariDownloadsPlist(for cleanName: String, bundlePath: String) -> (downloaded: Int64, total: Int64)? {
+        if let backoffUntil = totalBytesBackoffUntil[bundlePath], Date() < backoffUntil {
             return nil
         }
 
-        let entries = (plist["DownloadHistory"] as? [[String: Any]]) ?? (plist["Downloads"] as? [[String: Any]]) ?? []
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let safariPlistURL = URL(fileURLWithPath: "\(home)/Library/Safari/Downloads.plist")
+        let modDate = (try? safariPlistURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+
+        let entries: [[String: Any]]
+        if let modDate, modDate == lastSafariPlistModDate, !cachedSafariPlistEntries.isEmpty {
+            entries = cachedSafariPlistEntries
+        } else {
+            guard let data = try? Data(contentsOf: safariPlistURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                recordTotalBytesFailure(for: bundlePath)
+                return nil
+            }
+            entries = (plist["DownloadHistory"] as? [[String: Any]]) ?? (plist["Downloads"] as? [[String: Any]]) ?? []
+            lastSafariPlistModDate = modDate
+            cachedSafariPlistEntries = entries
+        }
+
         for entry in entries {
             let path = (entry["DownloadEntryPath"] as? String) ?? ""
             if path.contains(cleanName) {
                 let soFar = (entry["DownloadEntryProgressBytesSoFar"] as? NSNumber)?.int64Value ?? 0
                 let total = (entry["DownloadEntryProgressTotalToLoad"] as? NSNumber)?.int64Value ?? 0
                 if total > 0 || soFar > 0 {
+                    if total > 0 {
+                        clearTotalBytesBackoff(for: bundlePath)
+                    } else {
+                        recordTotalBytesFailure(for: bundlePath)
+                    }
                     return (downloaded: soFar, total: total)
                 }
             }
         }
+        recordTotalBytesFailure(for: bundlePath)
         return nil
     }
 
@@ -392,7 +531,7 @@ final class DownloadObserver: ObservableObject {
         }
 
         if totalBytes == 0 {
-            if let safariInfo = querySafariDownloadsPlist(for: cleanName) {
+            if let safariInfo = querySafariDownloadsPlist(for: cleanName, bundlePath: bundleURL.path) {
                 if totalBytes == 0 && safariInfo.total > 0 {
                     totalBytes = safariInfo.total
                 }
@@ -456,9 +595,9 @@ final class DownloadObserver: ObservableObject {
         let resourceValues = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .totalFileSizeKey, .creationDateKey])
         let currentBytes = Int64(resourceValues?.fileSize ?? 0)
 
-        // Query real total bytes from browser database (Chromium: Chrome, Arc, Brave, Edge)
+        // Query real total bytes from browser database (Chromium .crdownload only — never scan for Firefox .part)
         var totalBytes = knownTotalBytes[fileURL.path] ?? 0
-        if totalBytes <= 0 {
+        if totalBytes <= 0 && fileURL.pathExtension.lowercased() == "crdownload" {
             if let queried = queryChromiumTotalBytes(for: cleanName, fileURL: fileURL), queried > 0 {
                 totalBytes = queried
                 knownTotalBytes[fileURL.path] = queried
@@ -496,19 +635,16 @@ final class DownloadObserver: ObservableObject {
     }
 
     private func updatePollingState(hasActiveDownloads: Bool) {
-        if hasActiveDownloads && pollTimer == nil {
+        let shouldPoll = hasActiveDownloads && isLifecycleStarted && !isLifecyclePaused
+        if shouldPoll && pollTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 self?.scanDownloadsDirectory()
             }
             timer.tolerance = 0.15
             pollTimer = timer
-        } else if !hasActiveDownloads && pollTimer != nil {
+        } else if !shouldPoll && pollTimer != nil {
             pollTimer?.invalidate()
             pollTimer = nil
-            observedPeakBytes.removeAll()
-            speedTracker.removeAll()
-            knownTotalBytes.removeAll()
-            fileStartDates.removeAll()
         }
     }
 }

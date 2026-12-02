@@ -30,18 +30,33 @@ final class ClipboardHotKeyManager {
     var onTrigger: (() -> Void)?
 
     private let requiredHoldDuration: TimeInterval = 2.0
-    private let watchdogPollInterval: TimeInterval = 0.06
+
+    private static let cancelMonitorMask: NSEvent.EventTypeMask = [
+        .keyDown,
+        .systemDefined,
+        .leftMouseDown,
+        .rightMouseDown,
+        .otherMouseDown,
+        .leftMouseDragged,
+        .rightMouseDragged,
+        .otherMouseDragged,
+        .scrollWheel,
+        .magnify,
+        .swipe,
+        .rotate
+    ]
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var activeCancelGlobalMonitor: Any?
+    private var activeCancelLocalMonitor: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var menuObserver: NSObjectProtocol?
-    private var carbonHotKeyRefOptShiftV: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
+    private var carbonHotKeyToken: GlobalHotKeyToken?
 
     // MARK: - Cmd Hold Session State (Main Thread Only)
 
-    private var watchdogTimer: Timer?
+    private var holdTriggerWorkItem: DispatchWorkItem?
     private var isCommandKeyPhysicallyDown: Bool = false
     private var hasCancelledOrTriggeredCurrentHold: Bool = false
     private var holdStartTimestamp: TimeInterval = 0
@@ -50,6 +65,7 @@ final class ClipboardHotKeyManager {
     private var initialPasteboardChangeCount: Int = 0
     private var initialFrontmostPID: pid_t?
 
+    @MainActor
     init(onTrigger: @escaping () -> Void) {
         self.onTrigger = onTrigger
         setupMonitors()
@@ -58,9 +74,33 @@ final class ClipboardHotKeyManager {
     }
 
     deinit {
-        tearDown()
+        if let gm = globalMonitor {
+            NSEvent.removeMonitor(gm)
+        }
+        if let lm = localMonitor {
+            NSEvent.removeMonitor(lm)
+        }
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let menuObserver {
+            NotificationCenter.default.removeObserver(menuObserver)
+        }
+        if let token = carbonHotKeyToken {
+            Task { @MainActor in
+                GlobalHotKeyCenter.shared.unregister(token)
+            }
+        }
+        if let gm = activeCancelGlobalMonitor {
+            NSEvent.removeMonitor(gm)
+        }
+        if let lm = activeCancelLocalMonitor {
+            NSEvent.removeMonitor(lm)
+        }
+        holdTriggerWorkItem?.cancel()
     }
 
+    @MainActor
     func tearDown() {
         if let gm = globalMonitor {
             NSEvent.removeMonitor(gm)
@@ -78,103 +118,71 @@ final class ClipboardHotKeyManager {
             NotificationCenter.default.removeObserver(menuObserver)
             self.menuObserver = nil
         }
-        if let hk = carbonHotKeyRefOptShiftV {
-            UnregisterEventHotKey(hk)
-            carbonHotKeyRefOptShiftV = nil
+        if let token = carbonHotKeyToken {
+            GlobalHotKeyCenter.shared.unregister(token)
+            carbonHotKeyToken = nil
         }
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
-        }
-        stopWatchdogTimer()
+        removeCancelMonitors()
+        cancelHoldTriggerWorkItem()
         resetSessionOnCommandRelease()
     }
 
     // MARK: - Carbon HotKey Registration (Option + Shift + V)
 
+    @MainActor
     private func setupCarbonHotKeys() {
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-
-        let status = InstallEventHandler(
-            GetApplicationEventTarget(),
-            { (_, event, userData) -> OSStatus in
-                guard let userData = userData, let event = event else { return OSStatus(eventNotHandledErr) }
-                var hotKeyID = EventHotKeyID()
-                let err = GetEventParameter(
-                    event,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
-                )
-                if err == noErr && hotKeyID.signature == OSType(0x444E4348) {
-                    let manager = Unmanaged<ClipboardHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-                    DispatchQueue.main.async {
-                        manager.invalidateCurrentCommandHold()
-                        manager.onTrigger?()
-                    }
-                    return noErr
-                }
-                return OSStatus(eventNotHandledErr)
-            },
-            1,
-            &eventType,
-            selfPtr,
-            &eventHandlerRef
-        )
-
-        guard status == noErr else { return }
-
-        // Register Option + Shift + V (Signature 'DNCH', ID 2)
-        let hotKeyIDShift = EventHotKeyID(signature: OSType(0x444E4348), id: 2)
-        let optionShiftModifiers = UInt32(optionKey | shiftKey)
-        RegisterEventHotKey(
-            UInt32(kVK_ANSI_V),
-            optionShiftModifiers,
-            hotKeyIDShift,
-            GetApplicationEventTarget(),
-            0,
-            &carbonHotKeyRefOptShiftV
-        )
+        carbonHotKeyToken = GlobalHotKeyCenter.shared.register(
+            keyCode: UInt32(kVK_ANSI_V),
+            modifiers: UInt32(optionKey | shiftKey)
+        ) { [weak self] in
+            guard let self else { return }
+            self.invalidateCurrentCommandHold()
+            self.onTrigger?()
+        }
     }
 
     // MARK: - NSEvent Global & Local Monitors
 
     private func setupMonitors() {
-        let mask: NSEvent.EventTypeMask = [
-            .flagsChanged,
-            .keyDown,
-            .systemDefined,
-            .leftMouseDown,
-            .rightMouseDown,
-            .otherMouseDown,
-            .leftMouseDragged,
-            .rightMouseDragged,
-            .otherMouseDragged,
-            .scrollWheel,
-            .magnify,
-            .swipe,
-            .rotate
-        ]
-
+        // Permanent monitors strictly observe `.flagsChanged` so scrolling, mouse drags,
+        // gestures, and everyday typing never wake DynamicNotch via WindowServer IPC.
         if globalMonitor == nil {
-            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-                self?.handleEvent(event)
+            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                self?.evaluateFlagsChanged(event)
             }
         }
 
         if localMonitor == nil {
-            localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-                self?.handleEvent(event)
+            localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                self?.evaluateFlagsChanged(event)
                 return event
             }
+        }
+    }
+
+    private func installCancelMonitors() {
+        if activeCancelGlobalMonitor == nil {
+            activeCancelGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.cancelMonitorMask) { [weak self] event in
+                self?.handleCancelEvent(event)
+            }
+        }
+
+        if activeCancelLocalMonitor == nil {
+            activeCancelLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.cancelMonitorMask) { [weak self] event in
+                self?.handleCancelEvent(event)
+                return event
+            }
+        }
+    }
+
+    private func removeCancelMonitors() {
+        if let gm = activeCancelGlobalMonitor {
+            NSEvent.removeMonitor(gm)
+            activeCancelGlobalMonitor = nil
+        }
+        if let lm = activeCancelLocalMonitor {
+            NSEvent.removeMonitor(lm)
+            activeCancelLocalMonitor = nil
         }
     }
 
@@ -214,11 +222,8 @@ final class ClipboardHotKeyManager {
 
     // MARK: - Event Handling
 
-    private func handleEvent(_ event: NSEvent) {
+    private func handleCancelEvent(_ event: NSEvent) {
         switch event.type {
-        case .flagsChanged:
-            evaluateFlagsChanged(event)
-
         case .keyDown:
             invalidateCurrentCommandHold()
 
@@ -300,26 +305,27 @@ final class ClipboardHotKeyManager {
         initialPasteboardChangeCount = NSPasteboard.general.changeCount
         initialFrontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
-        stopWatchdogTimer()
-        let timer = Timer(
-            timeInterval: watchdogPollInterval,
-            repeats: true
-        ) { [weak self] _ in
-            self?.evaluateWatchdogTick()
+        cancelHoldTriggerWorkItem()
+        installCancelMonitors()
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.evaluateHoldCompletion()
         }
-        watchdogTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        holdTriggerWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + requiredHoldDuration, execute: work)
     }
 
     private func invalidateCurrentCommandHold() {
-        stopWatchdogTimer()
+        cancelHoldTriggerWorkItem()
+        removeCancelMonitors()
         if isCommandKeyPhysicallyDown {
             hasCancelledOrTriggeredCurrentHold = true
         }
     }
 
     private func resetSessionOnCommandRelease() {
-        stopWatchdogTimer()
+        cancelHoldTriggerWorkItem()
+        removeCancelMonitors()
         isCommandKeyPhysicallyDown = false
         hasCancelledOrTriggeredCurrentHold = false
         holdStartTimestamp = 0
@@ -327,14 +333,16 @@ final class ClipboardHotKeyManager {
         initialFrontmostPID = nil
     }
 
-    private func stopWatchdogTimer() {
-        watchdogTimer?.invalidate()
-        watchdogTimer = nil
+    private func cancelHoldTriggerWorkItem() {
+        holdTriggerWorkItem?.cancel()
+        holdTriggerWorkItem = nil
     }
 
-    private func evaluateWatchdogTick() {
+    private func evaluateHoldCompletion() {
+        cancelHoldTriggerWorkItem()
+        removeCancelMonitors()
+
         guard isCommandKeyPhysicallyDown, !hasCancelledOrTriggeredCurrentHold else {
-            stopWatchdogTimer()
             return
         }
 
@@ -380,9 +388,8 @@ final class ClipboardHotKeyManager {
         }
 
         // 5. Trigger only if clean pure Command hold reached required duration
-        if elapsed >= requiredHoldDuration {
+        if elapsed >= requiredHoldDuration - 0.02 {
             hasCancelledOrTriggeredCurrentHold = true
-            stopWatchdogTimer()
             onTrigger?()
         }
     }

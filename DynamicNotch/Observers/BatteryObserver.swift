@@ -20,7 +20,7 @@ enum BatteryEvent: Equatable {
     case full       // 100 %
 }
 
-final class BatteryObserver: ObservableObject {
+final class BatteryObserver: ObservableObject, ObserverLifecycleManaging {
 
     @Published private(set) var event:      BatteryEvent? = nil
     @Published private(set) var percentage: Int           = 100
@@ -29,6 +29,8 @@ final class BatteryObserver: ObservableObject {
     private var lastFiredEvent: BatteryEvent?
     private var lastObservedOnAC: Bool?
     private var runLoopSource: CFRunLoopSource?
+    private var isLifecycleStarted: Bool = false
+    private var isLifecyclePaused: Bool = false
 
     /// Records the exact timestamp of an AC power connect/disconnect event.
     /// Used by other observers (e.g. BrightnessObserver) to suppress automatic
@@ -40,16 +42,54 @@ final class BatteryObserver: ObservableObject {
     }
 
     init() {
+        isLifecycleStarted = true
         startMonitoring()
     }
 
     deinit {
+        stopMonitoringResources()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused && runLoopSource == nil {
+            startMonitoring()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        stopMonitoringResources()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            stopMonitoringResources()
+        } else if isLifecycleStarted && runLoopSource == nil {
+            startMonitoring()
+        }
+    }
+
+    private func stopMonitoringResources() {
         if let src = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            CFRunLoopSourceInvalidate(src)
+            runLoopSource = nil
         }
     }
 
     private func startMonitoring() {
+        guard runLoopSource == nil else {
+            update(isInitialSeed: true)
+            return
+        }
         let opaque = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
 
         runLoopSource = IOPSNotificationCreateRunLoopSource({ ctx in
@@ -59,7 +99,7 @@ final class BatteryObserver: ObservableObject {
         }, opaque)?.takeRetainedValue()
 
         if let src = runLoopSource {
-            CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         }
 
         update(isInitialSeed: true)
@@ -93,46 +133,53 @@ final class BatteryObserver: ObservableObject {
         let capacity = desc[kIOPSCurrentCapacityKey] as? Int    ?? 100
         let onAC     = (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.percentage != capacity {
-                self.percentage = capacity
+        if Thread.isMainThread {
+            applyPowerUpdate(capacity: capacity, onAC: onAC, isInitialSeed: isInitialSeed)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyPowerUpdate(capacity: capacity, onAC: onAC, isInitialSeed: isInitialSeed)
             }
-            if self.isCharging != onAC {
-                self.isCharging = onAC
-            }
+        }
+    }
 
-            if !isInitialSeed, let prevOnAC = self.lastObservedOnAC, prevOnAC != onAC {
-                self.lastPowerTransitionTime = Date()
-            }
-            self.lastObservedOnAC = onAC
+    private func applyPowerUpdate(capacity: Int, onAC: Bool, isInitialSeed: Bool) {
+        if self.percentage != capacity {
+            self.percentage = capacity
+        }
+        if self.isCharging != onAC {
+            self.isCharging = onAC
+        }
 
-            let currentSemanticState: BatteryEvent? = {
-                if onAC {
-                    if capacity >= 100 {
-                        return .full
-                    } else {
-                        return .charging
-                    }
+        if !isInitialSeed, let prevOnAC = self.lastObservedOnAC, prevOnAC != onAC {
+            self.lastPowerTransitionTime = Date()
+        }
+        self.lastObservedOnAC = onAC
+
+        let currentSemanticState: BatteryEvent? = {
+            if onAC {
+                if capacity >= 100 {
+                    return .full
                 } else {
-                    if capacity <= 20 {
-                        return .low
-                    }
-                    return nil
+                    return .charging
                 }
-            }()
-
-            if isInitialSeed {
-                self.lastFiredEvent = currentSemanticState
-                return
+            } else {
+                if capacity <= 20 {
+                    return .low
+                }
+                return nil
             }
+        }()
 
-            if let newEvent = currentSemanticState, newEvent != self.lastFiredEvent {
-                self.lastFiredEvent = newEvent
-                self.event = newEvent
-            } else if currentSemanticState == nil {
-                self.lastFiredEvent = nil
-            }
+        if isInitialSeed {
+            self.lastFiredEvent = currentSemanticState
+            return
+        }
+
+        if let newEvent = currentSemanticState, newEvent != self.lastFiredEvent {
+            self.lastFiredEvent = newEvent
+            self.event = newEvent
+        } else if currentSemanticState == nil {
+            self.lastFiredEvent = nil
         }
     }
 

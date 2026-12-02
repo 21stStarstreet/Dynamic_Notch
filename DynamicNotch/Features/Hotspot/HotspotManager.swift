@@ -13,7 +13,7 @@ import Combine
 import SwiftUI
 
 @MainActor
-final class HotspotManager: ObservableObject {
+final class HotspotManager: ObservableObject, ObserverLifecycleManaging {
 
     static let shared = HotspotManager()
 
@@ -33,6 +33,10 @@ final class HotspotManager: ObservableObject {
     private var workspaceCancellables = Set<AnyCancellable>()
     private var alertedThresholds: Set<Int> = []
     private var simulatedHotspot: HotspotItem? = nil
+    private var isRefreshInFlight: Bool = false
+    private var needsFollowUpRefresh: Bool = false
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
 
     // MARK: - Preferences
 
@@ -48,20 +52,55 @@ final class HotspotManager: ObservableObject {
         startMonitoring()
     }
 
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if workspaceCancellables.isEmpty {
+            setupDisplaySleepObservers()
+        }
+        if !isLifecyclePaused {
+            startMonitoring()
+        }
+    }
+
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        updateTelemetryPolling(active: false)
+        workspaceCancellables.removeAll()
+        if currentHotspot != nil {
+            currentHotspot = nil
+        }
+        if isConnectedToHotspot {
+            isConnectedToHotspot = false
+        }
+        alertedThresholds.removeAll()
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            updateTelemetryPolling(active: false)
+        } else if isLifecycleStarted {
+            refreshHotspotState()
+        }
+    }
+
     private func setupDisplaySleepObservers() {
         let wsCenter = NSWorkspace.shared.notificationCenter
         wsCenter.publisher(for: NSWorkspace.screensDidSleepNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.pollTimer?.cancel()
-                self?.pollTimer = nil
+                self?.updateTelemetryPolling(active: false)
             }
             .store(in: &workspaceCancellables)
 
         wsCenter.publisher(for: NSWorkspace.screensDidWakeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.startMonitoring()
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                self.refreshHotspotState()
             }
             .store(in: &workspaceCancellables)
     }
@@ -69,25 +108,50 @@ final class HotspotManager: ObservableObject {
     // MARK: - Network & Hotspot Monitoring
 
     func startMonitoring() {
-        pollTimer?.cancel()
-        // Check Wi-Fi and Tethering state every 3.0 seconds with tolerance for energy coalescing
-        pollTimer = Timer.publish(every: 3.0, tolerance: 0.75, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.refreshHotspotState()
-            }
-
+        updateTelemetryPolling(active: false)
         refreshHotspotState()
     }
 
+    private func updateTelemetryPolling(active: Bool) {
+        if active && isLifecycleStarted && !isLifecyclePaused {
+            guard pollTimer == nil else { return }
+            // Only poll battery/RSSI telemetry while an actual hardware hotspot is active
+            pollTimer = Timer.publish(every: 20.0, tolerance: 5.0, on: .main, in: .common)
+                .autoconnect()
+                .sink { [weak self] _ in
+                    self?.refreshHotspotState()
+                }
+        } else {
+            pollTimer?.cancel()
+            pollTimer = nil
+        }
+    }
+
+    private func finishRefreshCycle(isRealHotspotActive: Bool) {
+        updateTelemetryPolling(active: isRealHotspotActive)
+        isRefreshInFlight = false
+        if needsFollowUpRefresh {
+            needsFollowUpRefresh = false
+            refreshHotspotState()
+        }
+    }
+
     func refreshHotspotState() {
-        guard isEnabled else {
-            if isConnectedToHotspot {
+        guard isLifecycleStarted && !isLifecyclePaused && isEnabled else {
+            updateTelemetryPolling(active: false)
+            if (!isLifecycleStarted || !isEnabled), (isConnectedToHotspot || currentHotspot != nil) {
                 currentHotspot = nil
                 isConnectedToHotspot = false
+                alertedThresholds.removeAll()
             }
             return
         }
+
+        if isRefreshInFlight {
+            needsFollowUpRefresh = true
+            return
+        }
+        isRefreshInFlight = true
 
         hotspotQueue.async { [weak self] in
             guard let self else { return }
@@ -108,6 +172,7 @@ final class HotspotManager: ObservableObject {
                         self.isConnectedToHotspot = false
                         self.alertedThresholds.removeAll()
                     }
+                    self.finishRefreshCycle(isRealHotspotActive: false)
                 }
                 return
             }
@@ -116,6 +181,10 @@ final class HotspotManager: ObservableObject {
             if let tether = self.getTetherDeviceInfo(from: iface) {
                 let name = tether.deviceName ?? "iPhone"
                 DispatchQueue.main.async {
+                    guard self.isEnabled else {
+                        self.finishRefreshCycle(isRealHotspotActive: false)
+                        return
+                    }
                     self.simulatedHotspot = nil // Real live hardware detected!
                     self.applyHotspotTelemetry(
                         deviceName: name,
@@ -123,11 +192,12 @@ final class HotspotManager: ObservableObject {
                         signalBars: tether.signalBars,
                         cellularType: tether.cellularType
                     )
+                    self.finishRefreshCycle(isRealHotspotActive: true)
                 }
                 return
             }
 
-            // 2. SECOND PRIORITY: Check currently joined network (SSID / lastNetworkJoined / multi-source resolver)
+            // 2. SECOND PRIORITY: Check currently joined network (SSID / lastNetworkJoined / CoreWLAN/SCDynamicStore)
             var networkSSID = iface.ssid()
             var isNetworkHotspot = false
 
@@ -136,12 +206,12 @@ final class HotspotManager: ObservableObject {
                 if iface.responds(to: selLast),
                    let net = iface.perform(selLast)?.takeUnretainedValue() as? CWNetwork {
                     networkSSID = net.ssid
-                    isNetworkHotspot = (net as AnyObject).value(forKey: "isPersonalHotspot") as? Bool ?? false
+                    isNetworkHotspot = Self.safeKVCValue(on: net, key: "isPersonalHotspot") as? Bool ?? false
                 }
             }
 
             if networkSSID == nil || networkSSID?.isEmpty == true || networkSSID == "<redacted>" {
-                let fallbackSSID = NetworkObserver.queryCurrentSSID()
+                let fallbackSSID = NetworkObserver.queryCurrentSSID(allowSubprocessFallback: false)
                 if !fallbackSSID.isEmpty {
                     networkSSID = fallbackSSID
                 }
@@ -159,6 +229,10 @@ final class HotspotManager: ObservableObject {
                     let signal = self.estimateSignalBars(from: iface.rssiValue())
 
                     DispatchQueue.main.async {
+                        guard self.isEnabled else {
+                            self.finishRefreshCycle(isRealHotspotActive: false)
+                            return
+                        }
                         if self.currentWifiSSID != currentSSID {
                             self.currentWifiSSID = currentSSID
                         }
@@ -169,6 +243,7 @@ final class HotspotManager: ObservableObject {
                             signalBars: signal,
                             cellularType: nil
                         )
+                        self.finishRefreshCycle(isRealHotspotActive: true)
                     }
                     return
                 }
@@ -186,6 +261,7 @@ final class HotspotManager: ObservableObject {
                     if !self.isConnectedToHotspot {
                         self.isConnectedToHotspot = true
                     }
+                    self.finishRefreshCycle(isRealHotspotActive: false)
                     return
                 }
 
@@ -195,6 +271,7 @@ final class HotspotManager: ObservableObject {
                     self.isConnectedToHotspot = false
                     self.alertedThresholds.removeAll()
                 }
+                self.finishRefreshCycle(isRealHotspotActive: false)
             }
         }
     }
@@ -244,6 +321,13 @@ final class HotspotManager: ObservableObject {
         var cellularType: String?
     }
 
+    nonisolated private static func safeKVCValue(on object: AnyObject, key: String) -> Any? {
+        guard let nsObj = object as? NSObject else { return nil }
+        let selector = NSSelectorFromString(key)
+        guard nsObj.responds(to: selector) else { return nil }
+        return nsObj.value(forKey: key)
+    }
+
     nonisolated private func getTetherDeviceInfo(from interface: CWInterface) -> TetherDeviceInfo? {
         var tetherObj: NSObject? = nil
         let candidateSelectors = [
@@ -261,11 +345,11 @@ final class HotspotManager: ObservableObject {
         }
         guard let obj = tetherObj else { return nil }
 
-        let name = (obj.value(forKey: "deviceName") as? String) ?? "iPhone"
+        let name = (Self.safeKVCValue(on: obj, key: "deviceName") as? String) ?? "iPhone"
         var battery: Int? = nil
         for key in ["batteryLife", "batteryPercent", "batteryPercentage", "batteryLevel", "battery"] {
             if battery != nil { break }
-            if let bNum = obj.value(forKey: key) as? NSNumber {
+            if let bNum = Self.safeKVCValue(on: obj, key: key) as? NSNumber {
                 let dVal = bNum.doubleValue
                 if dVal > 1.0 && dVal <= 100.0 {
                     battery = Int(dVal)
@@ -278,12 +362,12 @@ final class HotspotManager: ObservableObject {
         }
 
         var signal: Int? = nil
-        if let sNum = obj.value(forKey: "signalStrength") as? NSNumber {
+        if let sNum = Self.safeKVCValue(on: obj, key: "signalStrength") as? NSNumber {
             signal = max(1, min(4, sNum.intValue))
         }
 
         var cellular: String? = nil
-        if let typeNum = obj.value(forKey: "networkType") as? NSNumber {
+        if let typeNum = Self.safeKVCValue(on: obj, key: "networkType") as? NSNumber {
             switch typeNum.intValue {
             case 2: cellular = "5G"
             case 1: cellular = "LTE"
@@ -300,7 +384,7 @@ final class HotspotManager: ObservableObject {
         // 1. Direct Apple Vendor Information Element inspection (OUI: 00:17:F2)
         if let cached = interface.cachedScanResults() {
             for network in cached where network.ssid == ssid {
-                if let isPH = (network as AnyObject).value(forKey: "isPersonalHotspot") as? Bool, isPH {
+                if let isPH = Self.safeKVCValue(on: network, key: "isPersonalHotspot") as? Bool, isPH {
                     return true
                 }
                 if let ieData = network.informationElementData {
@@ -326,20 +410,13 @@ final class HotspotManager: ObservableObject {
     }
 
     nonisolated private func resolveDeviceBattery(for deviceName: String, interface: CWInterface) -> Int? {
-        // 1. Direct CoreWLAN CWTetherDevice via lastTetherDeviceJoined
-        if let tether = getTetherDeviceInfo(from: interface), let b = tether.batteryLife {
-            return b
-        }
-
-        // 2. IOBluetooth paired devices check
+        // IOBluetooth paired devices check (CoreWLAN tether device was already checked by caller)
         if let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] {
             let targetLower = deviceName.lowercased()
             for dev in paired {
                 if let devName = dev.name?.lowercased(),
                    (devName == targetLower || devName.contains(targetLower) || targetLower.contains(devName)) {
-                    let sel = Selector(("batteryPercentSingle"))
-                    if dev.responds(to: sel),
-                       let val = dev.value(forKey: "batteryPercentSingle") as? Int,
+                    if let val = Self.safeKVCValue(on: dev, key: "batteryPercentSingle") as? Int,
                        (1...100).contains(val) {
                         return val
                     }
@@ -435,6 +512,7 @@ final class HotspotManager: ObservableObject {
         self.currentHotspot = nil
         self.isConnectedToHotspot = false
         self.alertedThresholds.removeAll()
+        updateTelemetryPolling(active: false)
         refreshHotspotState()
     }
 }

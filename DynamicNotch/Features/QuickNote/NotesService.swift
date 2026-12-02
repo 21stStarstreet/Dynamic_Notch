@@ -58,39 +58,28 @@ final class NotesService {
         let htmlBody = buildHtmlBody(from: lines)
         let escapedHtmlForScript = escapeForAppleScript(htmlBody)
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let scriptSource = """
-            tell application "Notes"
+        let scriptSource = """
+        tell application "Notes"
+            try
+                tell default account
+                    make new note at default folder with properties {body:"\(escapedHtmlForScript)"}
+                end tell
+            on error
                 try
                     tell default account
-                        make new note at default folder with properties {body:"\(escapedHtmlForScript)"}
+                        make new note with properties {body:"\(escapedHtmlForScript)"}
                     end tell
                 on error
-                    try
-                        tell default account
-                            make new note with properties {body:"\(escapedHtmlForScript)"}
-                        end tell
-                    on error
-                        make new note with properties {body:"\(escapedHtmlForScript)"}
-                    end try
+                    make new note with properties {body:"\(escapedHtmlForScript)"}
                 end try
-            end tell
-            """
+            end try
+        end tell
+        """
 
-            var errorInfo: NSDictionary?
-            guard let script = NSAppleScript(source: scriptSource) else {
-                DispatchQueue.main.async {
-                    completion(.failure(NotesError.scriptCompilationFailed))
-                }
-                return
-            }
-
-            script.executeAndReturnError(&errorInfo)
-
+        AppleScriptExecutor.executeAsync(scriptSource) { _, errorMessage in
             DispatchQueue.main.async {
-                if let errorInfo = errorInfo {
-                    let message = errorInfo[NSAppleScript.errorMessage] as? String ?? "Bilinmeyen hata"
-                    completion(.failure(NotesError.scriptExecutionFailed(message)))
+                if let errorMessage {
+                    completion(.failure(NotesError.scriptExecutionFailed(errorMessage)))
                 } else {
                     completion(.success(displayTitle))
                 }

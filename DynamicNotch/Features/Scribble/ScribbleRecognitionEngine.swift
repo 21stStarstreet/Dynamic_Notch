@@ -80,45 +80,56 @@ struct ScribbleStroke: Identifiable, Equatable {
 
     /// Resample stroke points to `count` equidistant points
     func resampled(to count: Int) -> [CGPoint] {
-        let pts = cgPoints
-        guard pts.count > 1 else {
-            return pts.isEmpty ? [] : Array(repeating: pts[0], count: count)
+        Self.resampleCGPoints(cgPoints, to: count)
+    }
+
+    fileprivate static func resampleCGPoints(_ points: [CGPoint], to count: Int) -> [CGPoint] {
+        guard points.count > 1 else {
+            return points.isEmpty ? [] : Array(repeating: points[0], count: count)
         }
-        let total = pathLength
+        guard count > 1 else {
+            return points.first.map { [$0] } ?? []
+        }
+        var total: CGFloat = 0
+        for i in 1..<points.count {
+            total += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+        }
         guard total > 0 else {
-            return Array(repeating: pts[0], count: count)
+            return Array(repeating: points[0], count: count)
         }
 
         let interval = total / CGFloat(count - 1)
-        var result: [CGPoint] = [pts[0]]
-        var currentDist: CGFloat = 0
-        var working = pts
+        var result: [CGPoint] = []
+        result.reserveCapacity(count)
+        result.append(points[0])
 
+        var currentDist: CGFloat = 0
+        var prev = points[0]
         var i = 1
-        while i < working.count {
-            let dx = working[i].x - working[i - 1].x
-            let dy = working[i].y - working[i - 1].y
-            let d = sqrt(dx * dx + dy * dy)
+        while i < points.count {
+            let curr = points[i]
+            let dx = curr.x - prev.x
+            let dy = curr.y - prev.y
+            let d = hypot(dx, dy)
             if currentDist + d >= interval {
                 let t = (interval - currentDist) / max(d, 0.0001)
                 let q = CGPoint(
-                    x: working[i - 1].x + t * dx,
-                    y: working[i - 1].y + t * dy
+                    x: prev.x + t * dx,
+                    y: prev.y + t * dy
                 )
                 result.append(q)
-                working.insert(q, at: i)
+                prev = q
                 currentDist = 0
+                if result.count == count { break }
             } else {
                 currentDist += d
+                prev = curr
+                i += 1
             }
-            i += 1
         }
 
-        while result.count < count {
-            if let last = pts.last { result.append(last) }
-        }
-        if result.count > count {
-            result = Array(result.prefix(count))
+        while result.count < count, let last = points.last {
+            result.append(last)
         }
         return result
     }
@@ -176,6 +187,15 @@ final class ScribbleRecognitionEngine {
         "return": "↩", "enter": "↵"
     ]
 
+    struct InstantRecognitionResult {
+        let candidates: [ScribbleCandidate]
+        let glyphLike: Bool
+        let hasStrongStructural: Bool
+        let structural: [ScribbleCandidate]
+        let cloud: [ScribbleCandidate]
+        let directional: [ScribbleCandidate]
+    }
+
     private struct PoolEntry {
         var text: String
         var score: Float
@@ -189,17 +209,97 @@ final class ScribbleRecognitionEngine {
         let weight: Float
     }
 
+    private static let cachedVisionLanguages: [String] = {
+        let probe = VNRecognizeTextRequest()
+        let supported = (try? probe.supportedRecognitionLanguages()) ?? []
+        return ["en-US", "tr-TR"].filter { supported.contains($0) }
+    }()
+
+    private static let customVisionWords = ["hello", "can", "now", "you", "mom", "sun"]
+
+    private static let cyrillicHomoglyphMap: [Character: Character] = [
+        "А": "A", "В": "B", "С": "C", "Е": "E", "Н": "H", "І": "I", "К": "K", "М": "M",
+        "О": "O", "Р": "P", "Т": "T", "Х": "X", "У": "Y",
+        "а": "a", "с": "c", "е": "e", "і": "i", "о": "o", "р": "p", "х": "x", "у": "y"
+    ]
+
+    private static let commonWordFixes: [String: String] = [
+        "helo": "hello", "nelo": "hello", "heo": "hello", "neo": "hello", "hlo": "hello",
+        "hel0": "hello", "hell0": "hello", "uns": "sun", "sUn": "sun"
+    ]
+
+    private let recognitionQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.scribble.recognition", qos: .userInitiated)
+    private let warmUpQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.scribble.warmup", qos: .utility)
+    private let stateLock = NSLock()
+    private var activeWorkItem: DispatchWorkItem?
+    private var activeToken: Int = 0
+    private var didWarmUp: Bool = false
+
     private init() {}
+
+    func warmUpIfNeeded() {
+        stateLock.lock()
+        let shouldWarm = !didWarmUp
+        didWarmUp = true
+        stateLock.unlock()
+        guard shouldWarm else { return }
+
+        warmUpQueue.async {
+            ScribblePointCloudRecognizer.warmUp()
+            ScribbleDirectionalGlyphMatcher.warmUp()
+        }
+    }
+
+    func cancelPendingRecognition() {
+        stateLock.lock()
+        activeToken &+= 1
+        activeWorkItem?.cancel()
+        activeWorkItem = nil
+        stateLock.unlock()
+    }
+
+    private func isTokenCurrent(_ token: Int) -> Bool {
+        stateLock.lock()
+        let current = (token == activeToken)
+        stateLock.unlock()
+        return current
+    }
 
     // MARK: - Instant Synchronous Recognition (< 0.2ms)
 
     func recognizeInstant(strokes: [ScribbleStroke], canvasSize: CGSize) -> [ScribbleCandidate] {
+        recognizeInstantDetailed(strokes: strokes, canvasSize: canvasSize).candidates
+    }
+
+    func recognizeInstantDetailed(strokes: [ScribbleStroke], canvasSize: CGSize) -> InstantRecognitionResult {
         let usable = strokes.filter { !$0.points.isEmpty }
-        guard !usable.isEmpty else { return [] }
+        guard !usable.isEmpty else {
+            return InstantRecognitionResult(
+                candidates: [],
+                glyphLike: false,
+                hasStrongStructural: false,
+                structural: [],
+                cloud: [],
+                directional: []
+            )
+        }
 
         let glyphLike = Self.isGlyphLike(usable)
+        guard glyphLike else {
+            return InstantRecognitionResult(
+                candidates: [],
+                glyphLike: false,
+                hasStrongStructural: false,
+                structural: [],
+                cloud: [],
+                directional: []
+            )
+        }
+
         let structural = ScribbleStructuralClassifier.classify(strokes: usable, canvasSize: canvasSize)
         let hasStrongStructural = structural.contains { $0.isSymbolMatch && $0.confidence >= 0.93 }
+        let cloud = hasStrongStructural ? [] : ScribblePointCloudRecognizer.match(strokes: usable)
+        let directional = ScribbleDirectionalGlyphMatcher.match(strokes: usable)
 
         var pool: [String: PoolEntry] = [:]
         func add(_ text: String, _ score: Float, symbol: Bool) {
@@ -214,17 +314,13 @@ final class ScribbleRecognitionEngine {
             }
         }
 
-        if glyphLike {
-            for c in structural { add(c.text, c.confidence, symbol: c.isSymbolMatch) }
-            if !hasStrongStructural {
-                for c in ScribblePointCloudRecognizer.match(strokes: usable) {
-                    add(c.text, c.confidence * 0.95, symbol: true)
-                }
-            }
-            for c in ScribbleDirectionalGlyphMatcher.match(strokes: usable) {
-                let scale: Float = hasStrongStructural && c.isSymbolMatch == false ? 0.90 : 1.0
-                add(c.text, c.confidence * scale, symbol: c.isSymbolMatch)
-            }
+        for c in structural { add(c.text, c.confidence, symbol: c.isSymbolMatch) }
+        for c in cloud {
+            add(c.text, c.confidence * 0.95, symbol: true)
+        }
+        for c in directional {
+            let scale: Float = hasStrongStructural && c.isSymbolMatch == false ? 0.90 : 1.0
+            add(c.text, c.confidence * scale, symbol: c.isSymbolMatch)
         }
 
         var results = pool.values.map { e in
@@ -234,33 +330,60 @@ final class ScribbleRecognitionEngine {
             if a.confidence != b.confidence { return a.confidence > b.confidence }
             return a.text.count < b.text.count
         }
-        return Array(results.prefix(5))
+        return InstantRecognitionResult(
+            candidates: Array(results.prefix(5)),
+            glyphLike: glyphLike,
+            hasStrongStructural: hasStrongStructural,
+            structural: structural,
+            cloud: cloud,
+            directional: directional
+        )
     }
 
     // MARK: - Public Recognition API
 
-    func recognize(strokes: [ScribbleStroke], canvasSize: CGSize, completion: @escaping ([ScribbleCandidate]) -> Void) {
+    func recognize(
+        strokes: [ScribbleStroke],
+        canvasSize: CGSize,
+        precomputed: InstantRecognitionResult? = nil,
+        completion: @escaping ([ScribbleCandidate]) -> Void
+    ) {
         let usable = strokes.filter { !$0.points.isEmpty }
         guard !usable.isEmpty, canvasSize.width > 10, canvasSize.height > 10 else {
+            cancelPendingRecognition()
             completion([])
             return
         }
 
-        let glyphLike = Self.isGlyphLike(usable)
+        stateLock.lock()
+        activeToken &+= 1
+        activeWorkItem?.cancel()
+        let token = activeToken
+        var item: DispatchWorkItem!
+        item = DispatchWorkItem { [weak self] in
+            guard let self, self.isTokenCurrent(token) else { return }
 
-        // TIER 1: strict structural classifier (microseconds) — only for single glyphs
-        let structural = glyphLike ? ScribbleStructuralClassifier.classify(strokes: usable, canvasSize: canvasSize) : []
-        let hasStrongStructural = structural.contains { $0.isSymbolMatch && $0.confidence >= 0.93 }
+            let glyphLike: Bool
+            let structural: [ScribbleCandidate]
+            let hasStrongStructural: Bool
+            let cloud: [ScribbleCandidate]
+            let directional: [ScribbleCandidate]
 
-        // TIER 2: point-cloud matcher for heart / star only (skipped when a strong structural hit exists)
-        let cloud = (glyphLike && !hasStrongStructural) ? ScribblePointCloudRecognizer.match(strokes: usable) : []
+            if let precomputed {
+                glyphLike = precomputed.glyphLike
+                structural = precomputed.structural
+                hasStrongStructural = precomputed.hasStrongStructural
+                cloud = precomputed.cloud
+                directional = precomputed.directional
+            } else {
+                glyphLike = Self.isGlyphLike(usable)
+                structural = glyphLike ? ScribbleStructuralClassifier.classify(strokes: usable, canvasSize: canvasSize) : []
+                hasStrongStructural = structural.contains { $0.isSymbolMatch && $0.confidence >= 0.93 }
+                cloud = (glyphLike && !hasStrongStructural) ? ScribblePointCloudRecognizer.match(strokes: usable) : []
+                directional = glyphLike ? ScribbleDirectionalGlyphMatcher.match(strokes: usable) : []
+            }
 
-        // TIER 2.5: Ordered Directional Polyline + Tangent Matcher for single glyphs (letters, digits, symbols)
-        let directional = glyphLike ? ScribbleDirectionalGlyphMatcher.match(strokes: usable) : []
-
-        // TIER 3: Apple Vision OCR on several clean renders (background thread)
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self = self else { return }
+            guard self.isTokenCurrent(token) else { return }
 
             var pool: [String: PoolEntry] = [:]
 
@@ -291,15 +414,23 @@ final class ScribbleRecognitionEngine {
             let topDirectional = directional.first
             let visionScale: Float = hasStrongStructural ? 0.80 : 0.92
 
-            // Render variants: for single glyphs, include a 4-copy horizontal tile so Vision's line detector fires!
-            let renderConfigs: [(thickness: CGFloat, copies: Int)] = glyphLike
-                ? [(1.0, 1), (0.85, 4)]
-                : [(0.90, 1), (0.60, 1)]
+            // Render variants: compact caps and single-pass for words or strong structural glyphs.
+            let renderConfigs: [(thickness: CGFloat, copies: Int)]
+            let includeLanguageCorrection: Bool
+            if glyphLike {
+                renderConfigs = hasStrongStructural ? [(1.0, 1)] : [(1.0, 1), (0.85, 4)]
+                includeLanguageCorrection = false
+            } else {
+                renderConfigs = [(0.85, 1)]
+                includeLanguageCorrection = true
+            }
 
             for cfg in renderConfigs {
+                guard self.isTokenCurrent(token) else { return }
                 guard let image = self.renderBitmap(strokes: usable, thickness: cfg.thickness, copies: cfg.copies) else { continue }
+                guard self.isTokenCurrent(token) else { return }
 
-                for hit in self.runVision(on: image) {
+                for hit in self.runVision(on: image, includeLanguageCorrection: includeLanguageCorrection) {
                     var text = Self.sanitizeLatinText(hit.text)
                     if glyphLike {
                         text = text.replacingOccurrences(of: " ", with: "")
@@ -355,6 +486,8 @@ final class ScribbleRecognitionEngine {
                 }
             }
 
+            guard self.isTokenCurrent(token) else { return }
+
             let ranked = pool.values.sorted { a, b in
                 let sa = a.score + min(0.16, 0.05 * Float(max(0, a.votes - 1)))
                 let sb = b.score + min(0.16, 0.05 * Float(max(0, b.votes - 1)))
@@ -369,8 +502,15 @@ final class ScribbleRecognitionEngine {
             }
 
             let final = Array(results.filter { $0.confidence >= 0.12 }.prefix(6))
-            DispatchQueue.main.async { completion(final) }
+            DispatchQueue.main.async {
+                guard self.isTokenCurrent(token) else { return }
+                completion(final)
+            }
         }
+        activeWorkItem = item
+        stateLock.unlock()
+
+        recognitionQueue.async(execute: item)
     }
 
     /// Collapses a repeated single-glyph OCR string (e.g. "aaaa" -> "a", "2222" -> "2").
@@ -386,21 +526,12 @@ final class ScribbleRecognitionEngine {
 
     /// Maps Cyrillic homoglyphs that Vision occasionally emits back to standard Latin characters.
     private static func sanitizeLatinText(_ s: String) -> String {
-        let map: [Character: Character] = [
-            "А": "A", "В": "B", "С": "C", "Е": "E", "Н": "H", "І": "I", "К": "K", "М": "M",
-            "О": "O", "Р": "P", "Т": "T", "Х": "X", "У": "Y",
-            "а": "a", "с": "c", "е": "e", "і": "i", "о": "o", "р": "p", "х": "x", "у": "y"
-        ]
-        return String(s.map { map[$0] ?? $0 })
+        String(s.map { cyrillicHomoglyphMap[$0] ?? $0 })
     }
 
     /// Corrects classic handwritten cursive/print double-letter drops in Vision (e.g. "helo" -> "hello").
     private static func commonWordCorrection(_ w: String) -> String? {
-        let fixes: [String: String] = [
-            "helo": "hello", "nelo": "hello", "heo": "hello", "neo": "hello", "hlo": "hello",
-            "hel0": "hello", "hell0": "hello", "uns": "sun", "sUn": "sun"
-        ]
-        return fixes[w]
+        commonWordFixes[w]
     }
 
     /// True when the drawing looks like one single glyph (letter / digit / symbol) rather than a word.
@@ -424,28 +555,33 @@ final class ScribbleRecognitionEngine {
 
     // MARK: - Vision
 
-    private func runVision(on image: CGImage) -> [VisionHit] {
+    private func runVision(on image: CGImage, includeLanguageCorrection: Bool) -> [VisionHit] {
         let raw = VNRecognizeTextRequest()
         raw.recognitionLevel = .accurate
         raw.usesLanguageCorrection = false
-
-        let words = VNRecognizeTextRequest()
-        words.recognitionLevel = .accurate
-        words.usesLanguageCorrection = true
-
-        let supported = (try? raw.supportedRecognitionLanguages()) ?? []
-        let langs = ["en-US", "tr-TR"].filter { supported.contains($0) }
-        if !langs.isEmpty {
-            raw.recognitionLanguages = langs
-            words.recognitionLanguages = langs
+        if !Self.cachedVisionLanguages.isEmpty {
+            raw.recognitionLanguages = Self.cachedVisionLanguages
         }
-        words.customWords = ["hello", "can", "now", "you", "mom", "sun"]
+
+        var requests: [VNRequest] = [raw]
+        var passes: [(VNRecognizeTextRequest, Float)] = [(raw, 1.0)]
+
+        if includeLanguageCorrection {
+            let words = VNRecognizeTextRequest()
+            words.recognitionLevel = .accurate
+            words.usesLanguageCorrection = true
+            if !Self.cachedVisionLanguages.isEmpty {
+                words.recognitionLanguages = Self.cachedVisionLanguages
+            }
+            words.customWords = Self.customVisionWords
+            requests.append(words)
+            passes.append((words, 0.95))
+        }
 
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try? handler.perform([raw, words])
+        try? handler.perform(requests)
 
         var hits: [VisionHit] = []
-        let passes: [(VNRecognizeTextRequest, Float)] = [(raw, 1.0), (words, 0.95)]
         for (request, weight) in passes {
             let observations = request.results ?? []
             for obs in observations {
@@ -475,18 +611,31 @@ final class ScribbleRecognitionEngine {
         let strokeW = max(1.0, maxX - minX)
         let strokeH = max(1.0, maxY - minY)
 
+        let maxWidth: CGFloat = 1800.0
+        let maxHeight: CGFloat = 1600.0
         let basis = max(strokeH, 16.0)
-        let scale = min(6.0, max(1.2, 150.0 / basis))
-        let drawW = strokeW * scale
-        let drawH = strokeH * scale
+        var scale = min(6.0, max(1.2, 150.0 / basis))
+        var drawW = strokeW * scale
+        var drawH = strokeH * scale
+        var pad = max(44.0, drawH * 0.28)
+        var gap: CGFloat = copies > 1 ? max(drawH * 0.55, 28.0) : 0
+        var totalW = drawW * CGFloat(copies) + gap * CGFloat(max(0, copies - 1))
+
+        let fitScaleX = (maxWidth - pad * 2.0) / max(1.0, totalW)
+        let fitScaleY = (maxHeight - pad * 2.0) / max(1.0, drawH)
+        let clampFactor = min(1.0, min(fitScaleX, fitScaleY))
+        if clampFactor < 1.0 && clampFactor > 0.05 {
+            scale *= clampFactor
+            drawW = strokeW * scale
+            drawH = strokeH * scale
+            pad = max(24.0, drawH * 0.28)
+            gap = copies > 1 ? max(drawH * 0.55, 20.0) : 0
+            totalW = drawW * CGFloat(copies) + gap * CGFloat(max(0, copies - 1))
+        }
 
         let lineWidth = min(13.0, max(3.2, drawH * 0.062 * thickness))
-        let pad = max(44.0, drawH * 0.28)
-
-        let gap: CGFloat = copies > 1 ? max(drawH * 0.55, 28.0) : 0
-        let totalW = drawW * CGFloat(copies) + gap * CGFloat(max(0, copies - 1))
-        let width = Int(min(4000.0, ceil(totalW + pad * 2.0)))
-        let height = Int(min(4000.0, ceil(drawH + pad * 2.0)))
+        let width = Int(min(maxWidth, ceil(totalW + pad * 2.0)))
+        let height = Int(min(maxHeight, ceil(drawH + pad * 2.0)))
 
         guard let ctx = CGContext(
             data: nil,
@@ -1050,6 +1199,10 @@ enum ScribblePointCloudRecognizer {
 
     private static let sampleCount = 32
 
+    static func warmUp() {
+        _ = templates
+    }
+
     private static let templates: [Template] = {
         var list: [Template] = []
 
@@ -1124,41 +1277,7 @@ enum ScribblePointCloudRecognizer {
     }
 
     private static func resamplePolyline(points: [CGPoint], count: Int) -> [CGPoint] {
-        guard points.count > 1 else {
-            return points.isEmpty ? [] : Array(repeating: points[0], count: count)
-        }
-        var total: CGFloat = 0
-        for i in 1..<points.count {
-            total += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
-        }
-        guard total > 0 else { return Array(repeating: points[0], count: count) }
-
-        let interval = total / CGFloat(count - 1)
-        var resampled: [CGPoint] = [points[0]]
-        var currentDist: CGFloat = 0
-        var working = points
-
-        var i = 1
-        while i < working.count {
-            let dx = working[i].x - working[i - 1].x
-            let dy = working[i].y - working[i - 1].y
-            let d = hypot(dx, dy)
-            if currentDist + d >= interval {
-                let t = (interval - currentDist) / max(d, 0.0001)
-                let q = CGPoint(x: working[i - 1].x + t * dx, y: working[i - 1].y + t * dy)
-                resampled.append(q)
-                working.insert(q, at: i)
-                currentDist = 0
-            } else {
-                currentDist += d
-            }
-            i += 1
-        }
-
-        while resampled.count < count {
-            if let last = points.last { resampled.append(last) }
-        }
-        return Array(resampled.prefix(count))
+        ScribbleStroke.resampleCGPoints(points, to: count)
     }
 
     private static func cloudDistance(_ a: [CGPoint], _ b: [CGPoint]) -> CGFloat {
@@ -1195,6 +1314,10 @@ enum ScribbleDirectionalGlyphMatcher {
     }
 
     private static let sampleCount = 32
+
+    static func warmUp() {
+        _ = templates
+    }
 
     private static let templates: [GlyphTemplate] = {
         var list: [GlyphTemplate] = []
@@ -1404,40 +1527,7 @@ enum ScribbleDirectionalGlyphMatcher {
     }
 
     private static func resamplePolyline(_ points: [CGPoint], count: Int) -> [CGPoint] {
-        guard points.count > 1 else {
-            return points.isEmpty ? [] : Array(repeating: points[0], count: count)
-        }
-        var total: CGFloat = 0
-        for i in 1..<points.count {
-            total += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
-        }
-        guard total > 0 else { return Array(repeating: points[0], count: count) }
-
-        let interval = total / CGFloat(count - 1)
-        var resampled: [CGPoint] = [points[0]]
-        var currentDist: CGFloat = 0
-        var working = points
-
-        var i = 1
-        while i < working.count {
-            let dx = working[i].x - working[i - 1].x
-            let dy = working[i].y - working[i - 1].y
-            let d = hypot(dx, dy)
-            if currentDist + d >= interval {
-                let t = (interval - currentDist) / max(d, 0.0001)
-                let q = CGPoint(x: working[i - 1].x + t * dx, y: working[i - 1].y + t * dy)
-                resampled.append(q)
-                working.insert(q, at: i)
-                currentDist = 0
-            } else {
-                currentDist += d
-            }
-            i += 1
-        }
-        while resampled.count < count {
-            if let last = points.last { resampled.append(last) }
-        }
-        return Array(resampled.prefix(count))
+        ScribbleStroke.resampleCGPoints(points, to: count)
     }
 
     private static func densifyLinear(_ pts: [CGPoint], stepsPerUnit: Double) -> [CGPoint] {

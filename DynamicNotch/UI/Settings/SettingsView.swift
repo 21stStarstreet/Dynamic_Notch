@@ -244,7 +244,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 635)
+        .frame(minWidth: 440, idealWidth: 440, maxWidth: 440, minHeight: 480, idealHeight: 635)
         .onAppear {
             spotifyService.refreshPermissionStatus()
         }

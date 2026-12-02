@@ -23,7 +23,7 @@ enum BluetoothEvent {
 
 // MARK: - Observer
 
-final class BluetoothObserver: NSObject, ObservableObject {
+final class BluetoothObserver: NSObject, ObservableObject, ObserverLifecycleManaging {
 
     @Published private(set) var event: BluetoothEvent? = nil
 
@@ -36,20 +36,69 @@ final class BluetoothObserver: NSObject, ObservableObject {
     // Strong reference required — IOBluetoothUserNotification retains nothing
     // for us; we must keep the registration alive.
     private var connectRegistration: IOBluetoothUserNotification?
+    private var disconnectRegistrations: [String: IOBluetoothUserNotification] = [:]
+    private var isLifecycleStarted: Bool = false
+    private var isLifecyclePaused: Bool = false
 
-    override init() {
+    init(autoStart: Bool = true) {
         super.init()
+        isLifecycleStarted = autoStart
+        if autoStart {
+            startBluetoothNotifications()
+        }
+    }
+
+    deinit {
+        stopBluetoothNotifications()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            startBluetoothNotifications()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        stopBluetoothNotifications()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            stopBluetoothNotifications()
+        } else if isLifecycleStarted {
+            startBluetoothNotifications()
+        }
+    }
+
+    private func startBluetoothNotifications() {
+        guard connectRegistration == nil else { return }
         connectRegistration = IOBluetoothDevice.register(
             forConnectNotifications: self,
             selector: #selector(deviceDidConnect(_:device:))
         )
     }
 
-    deinit {
+    private func stopBluetoothNotifications() {
         connectRegistration?.unregister()
+        connectRegistration = nil
+        for reg in disconnectRegistrations.values {
+            reg.unregister()
+        }
+        disconnectRegistrations.removeAll()
     }
 
     private var inFlightQueries: Set<String> = []
+    private var negativeLookupCache: [String: Date] = [:]
+    private let negativeCacheTTL: TimeInterval = 30.0
 
     // MARK: - Public Query & Simulation Support
 
@@ -68,6 +117,10 @@ final class BluetoothObserver: NSObject, ObservableObject {
 
     private func requestBackgroundBatteryLookup(for deviceName: String) {
         guard !inFlightQueries.contains(deviceName) else { return }
+        if let failedAt = negativeLookupCache[deviceName],
+           Date().timeIntervalSince(failedAt) < negativeCacheTTL {
+            return
+        }
         inFlightQueries.insert(deviceName)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -77,13 +130,17 @@ final class BluetoothObserver: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.inFlightQueries.remove(deviceName)
                 if let live {
+                    self.negativeLookupCache.removeValue(forKey: deviceName)
                     self.deviceBatteryPercentages[deviceName] = live
+                } else {
+                    self.negativeLookupCache[deviceName] = Date()
                 }
             }
         }
     }
 
     func setSimulatedBatteryPercentage(_ percentage: Int?, for deviceName: String) {
+        negativeLookupCache.removeValue(forKey: deviceName)
         if let percentage {
             deviceBatteryPercentages[deviceName] = min(max(percentage, 0), 100)
         } else {
@@ -98,6 +155,7 @@ final class BluetoothObserver: NSObject, ObservableObject {
 
     /// Triggers a simulated connection event that notifies all listeners (Notch + AirPods card).
     func debugTriggerConnected(name: String, battery: Int? = nil, detailedBattery: AirPodsBattery? = nil) {
+        negativeLookupCache.removeValue(forKey: name)
         if let battery {
             deviceBatteryPercentages[name] = min(max(battery, 0), 100)
         }
@@ -121,11 +179,17 @@ final class BluetoothObserver: NSObject, ObservableObject {
             return
         }
 
-        // Register for the complementary disconnect event on this *specific* device.
-        device.register(
+        // Register for the complementary disconnect event on this *specific* device and store the token.
+        let regKey = address ?? name
+        if let previousReg = disconnectRegistrations.removeValue(forKey: regKey) {
+            previousReg.unregister()
+        }
+        if let disconnectReg = device.register(
             forDisconnectNotification: self,
             selector: #selector(deviceDidDisconnect(_:device:))
-        )
+        ) {
+            disconnectRegistrations[regKey] = disconnectReg
+        }
 
         // 1. Instant in-memory check (AirPods / Beats selectors on device)
         let immediateBattery  = fastDirectBatteryPercentage(for: device)
@@ -133,6 +197,7 @@ final class BluetoothObserver: NSObject, ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.negativeLookupCache.removeValue(forKey: name)
             if let immediateBattery {
                 self.deviceBatteryPercentages[name] = immediateBattery
             }
@@ -142,33 +207,41 @@ final class BluetoothObserver: NSObject, ObservableObject {
             self.event = .connected(name)
         }
 
-        // 2. Perform deep resolution (IOKit + Plist) on a background thread so UI never hitches
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak device] in
-            guard let self else { return }
-            let deepBattery   = self.resolveBatteryPercentage(for: device, name: name, address: address)
-            let deepDetailed  = self.resolveDetailedBattery(for: device, name: name, address: address)
-            DispatchQueue.main.async {
-                if let deepBattery {
-                    self.deviceBatteryPercentages[name] = deepBattery
-                }
-                if deepDetailed.hasAnyData {
-                    self.deviceDetailedBatteries[name] = deepDetailed
+        // 2. Single combined background pass (avoids duplicate IOKit/plist sweeps)
+        if !immediateDetailed.hasAnyData || immediateBattery == nil {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak device] in
+                guard let self else { return }
+                let resolved = self.resolveCombinedBattery(for: device, name: name, address: address)
+                DispatchQueue.main.async {
+                    if let pct = resolved.percentage {
+                        self.deviceBatteryPercentages[name] = pct
+                        self.negativeLookupCache.removeValue(forKey: name)
+                    }
+                    if resolved.detailed.hasAnyData {
+                        self.deviceDetailedBatteries[name] = resolved.detailed
+                    }
                 }
             }
         }
 
         // 3. AirPods AAP battery telemetry often arrives ~350–500ms after the initial ACL connection.
-        // Perform follow-up check on background queue so main thread is completely free.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.50) { [weak self, weak device] in
-            guard let self else { return }
-            let delayedBattery  = self.resolveBatteryPercentage(for: device, name: name, address: address)
-            let delayedDetailed = self.resolveDetailedBattery(for: device, name: name, address: address)
-            DispatchQueue.main.async {
-                if let delayedBattery {
-                    self.deviceBatteryPercentages[name] = delayedBattery
-                }
-                if delayedDetailed.hasAnyData {
-                    self.deviceDetailedBatteries[name] = delayedDetailed
+        // Only run follow-up if detailed battery data is still missing and device remains connected.
+        if !immediateDetailed.hasAnyData {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { [weak self, weak device] in
+                guard let self, let device, device.isConnected() else { return }
+                if self.deviceDetailedBatteries[name]?.hasAnyData == true { return }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self, weak device] in
+                    guard let self else { return }
+                    let delayed = self.resolveCombinedBattery(for: device, name: name, address: address)
+                    DispatchQueue.main.async {
+                        if let pct = delayed.percentage {
+                            self.deviceBatteryPercentages[name] = pct
+                            self.negativeLookupCache.removeValue(forKey: name)
+                        }
+                        if delayed.detailed.hasAnyData {
+                            self.deviceDetailedBatteries[name] = delayed.detailed
+                        }
+                    }
                 }
             }
         }
@@ -178,7 +251,10 @@ final class BluetoothObserver: NSObject, ObservableObject {
         _ notification: IOBluetoothUserNotification,
         device: IOBluetoothDevice
     ) {
+        notification.unregister()
         let name = device.name ?? "Bilinmeyen Cihaz"
+        let regKey = device.addressString ?? name
+        disconnectRegistrations.removeValue(forKey: regKey)
 
         // Ignore background devices that were filtered on connect
         guard isUserFacingPeripheral(device, name: name) else {
@@ -190,6 +266,7 @@ final class BluetoothObserver: NSObject, ObservableObject {
             self.deviceBatteryPercentages.removeValue(forKey: name)
             self.deviceDetailedBatteries.removeValue(forKey: name)
             self.inFlightQueries.remove(name)
+            self.negativeLookupCache.removeValue(forKey: name)
             self.event = .disconnected(name)
         }
     }
@@ -221,6 +298,11 @@ final class BluetoothObserver: NSObject, ObservableObject {
     }
 
     private func isAudioDevice(_ device: IOBluetoothDevice, name: String) -> Bool {
+        let majorClass = (device.classOfDevice >> 8) & 0x1F
+        if majorClass == 0x04 {
+            return true // Audio/Video Major Class (avoids SDP query)
+        }
+
         let lower = name.lowercased()
         let audioKeywords = [
             "airpods", "beats", "bose", "sony", "galaxy", "samsung",
@@ -243,11 +325,15 @@ final class BluetoothObserver: NSObject, ObservableObject {
             return true
         }
 
-        let majorClass = (device.classOfDevice >> 8) & 0x1F
-        return majorClass == 0x04 // Audio/Video Major Class
+        return false
     }
 
     private func isPeripheralDevice(_ device: IOBluetoothDevice, name: String) -> Bool {
+        let majorClass = (device.classOfDevice >> 8) & 0x1F
+        if majorClass == 0x05 {
+            return true // Peripheral Major Class (avoids SDP query)
+        }
+
         let lower = name.lowercased()
         let peripheralKeywords = [
             "mouse", "keyboard", "trackpad", "controller", "gamepad",
@@ -262,8 +348,7 @@ final class BluetoothObserver: NSObject, ObservableObject {
             return true
         }
 
-        let majorClass = (device.classOfDevice >> 8) & 0x1F
-        return majorClass == 0x05 // Peripheral Major Class
+        return false
     }
 
 
@@ -318,6 +403,34 @@ final class BluetoothObserver: NSObject, ObservableObject {
         return AirPodsBattery(left: left, right: right, caseLevel: caseLevel)
     }
 
+    /// Resolves both percentage and detailed battery in a single pass to prevent duplicate IORegistry sweeps.
+    private func resolveCombinedBattery(
+        for device: IOBluetoothDevice?,
+        name: String,
+        address: String? = nil
+    ) -> (percentage: Int?, detailed: AirPodsBattery) {
+        var fastSingle = device.flatMap { fastDirectBatteryPercentage(for: $0) }
+        let fastDetailed = device.map { fastDetailedBattery(for: $0) } ?? .unknown
+
+        if fastDetailed.hasAnyData {
+            if fastSingle == nil {
+                let earValues = [fastDetailed.left, fastDetailed.right].compactMap { $0 }
+                fastSingle = earValues.min()
+            }
+            return (fastSingle, fastDetailed)
+        }
+
+        if let fastSingle {
+            return (fastSingle, AirPodsBattery(left: fastSingle, right: fastSingle, caseLevel: nil))
+        }
+
+        if let resolved = resolveBatteryPercentage(for: device, name: name, address: address) {
+            return (resolved, AirPodsBattery(left: resolved, right: resolved, caseLevel: nil))
+        }
+
+        return (nil, .unknown)
+    }
+
     /// Multi-source resolution that tries IOKit + plist after selector fallback.
     func resolveDetailedBattery(
         for device: IOBluetoothDevice?,
@@ -368,7 +481,7 @@ final class BluetoothObserver: NSObject, ObservableObject {
             .lowercased()
             .replacingOccurrences(of: "-", with: ":")
 
-        let serviceNames = ["AppleDeviceManagementHIDEventService", "IOHIDEventService", "IOService"]
+        let serviceNames = ["AppleDeviceManagementHIDEventService", "IOHIDEventService"]
         for serviceName in serviceNames {
             var iterator: io_iterator_t = 0
             let result = IOServiceGetMatchingServices(
@@ -382,38 +495,33 @@ final class BluetoothObserver: NSObject, ObservableObject {
             var foundPct: Int? = nil
 
             while service != 0 {
-                defer {
-                    IOObjectRelease(service)
-                    service = IOIteratorNext(iterator)
-                }
-
-                if foundPct != nil { continue }
-
+                let current = service
                 var unmanagedProps: Unmanaged<CFMutableDictionary>?
-                guard IORegistryEntryCreateCFProperties(
-                    service,
+                if IORegistryEntryCreateCFProperties(
+                    current,
                     &unmanagedProps,
                     kCFAllocatorDefault,
                     0
                 ) == KERN_SUCCESS,
-                let dict = unmanagedProps?.takeRetainedValue() as? [String: Any] else {
-                    continue
+                let dict = unmanagedProps?.takeRetainedValue() as? [String: Any] {
+                    let product = (dict["Product"] as? String)?.lowercased() ?? ""
+                    let devAddr = (dict["DeviceAddress"] as? String)?
+                        .lowercased()
+                        .replacingOccurrences(of: "-", with: ":") ?? ""
+
+                    let nameMatches = !targetNameLower.isEmpty && !product.isEmpty &&
+                        (product.contains(targetNameLower) || targetNameLower.contains(product))
+                    let addrMatches = normalizedTargetAddr != nil && !devAddr.isEmpty && devAddr == normalizedTargetAddr
+
+                    if (nameMatches || addrMatches), let pct = extractBatteryInt(from: dict) {
+                        foundPct = pct
+                        IOObjectRelease(current)
+                        break
+                    }
                 }
 
-                let product = (dict["Product"] as? String)?.lowercased() ?? ""
-                let devAddr = (dict["DeviceAddress"] as? String)?
-                    .lowercased()
-                    .replacingOccurrences(of: "-", with: ":") ?? ""
-
-                let nameMatches = !targetNameLower.isEmpty && !product.isEmpty &&
-                    (product.contains(targetNameLower) || targetNameLower.contains(product))
-                let addrMatches = normalizedTargetAddr != nil && !devAddr.isEmpty && devAddr == normalizedTargetAddr
-
-                guard nameMatches || addrMatches else { continue }
-
-                if let pct = extractBatteryInt(from: dict) {
-                    foundPct = pct
-                }
+                IOObjectRelease(current)
+                service = IOIteratorNext(iterator)
             }
 
             IOObjectRelease(iterator)

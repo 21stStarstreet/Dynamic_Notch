@@ -486,14 +486,14 @@ final class ScrollWheelCatcherView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        return self
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
     }
 
     override func mouseDown(with event: NSEvent) {
         lastDragY = event.locationInWindow.y
         isDragging = false
         super.mouseDown(with: event)
-        nextResponder?.mouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -509,13 +509,11 @@ final class ScrollWheelCatcherView: NSView {
         }
 
         super.mouseDragged(with: event)
-        nextResponder?.mouseDragged(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
         if !isDragging {
             super.mouseUp(with: event)
-            nextResponder?.mouseUp(with: event)
         }
         isDragging = false
     }

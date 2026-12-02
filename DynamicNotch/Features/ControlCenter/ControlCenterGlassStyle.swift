@@ -115,7 +115,6 @@ struct ControlCenterGlassLensSurface: View {
             tileShape
                 .strokeBorder(rimColor, lineWidth: rimLineWidth)
         }
-        .drawingGroup(opaque: false)
         .shadow(
             color: (isDraggingOrResizing || isHovered)
                 ? Color.black.opacity(isDraggingOrResizing ? 0.42 : 0.24)
@@ -179,6 +178,9 @@ struct ControlCenterRemoveBadge: View {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.76)) { isPressed = false }
                 }
         )
+        .onDisappear {
+            isPressed = false
+        }
     }
 }
 
@@ -225,6 +227,9 @@ struct ControlCenterResizeArcHandle: View {
         }
         .animation(.spring(response: 0.22, dampingFraction: 0.76), value: isHovered)
         .animation(.spring(response: 0.22, dampingFraction: 0.76), value: isResizing)
+        .onDisappear {
+            isHovered = false
+        }
     }
 }
 
@@ -304,6 +309,9 @@ struct ControlCenterJiggleModifier: ViewModifier {
                         wobble = false
                     }
                 }
+            }
+            .onDisappear {
+                wobble = false
             }
     }
 

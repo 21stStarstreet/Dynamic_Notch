@@ -11,7 +11,7 @@ import AppKit
 import Combine
 import CoreGraphics
 
-final class BrightnessObserver: ObservableObject {
+final class BrightnessObserver: ObservableObject, ObserverLifecycleManaging {
 
     // MARK: - Published Properties
 
@@ -29,29 +29,93 @@ final class BrightnessObserver: ObservableObject {
     private var getBrightnessFunc: DisplayServicesGetBrightnessType?
     private var setBrightnessFunc: DisplayServicesSetBrightnessType?
 
-    private let workerQueue = DispatchQueue(label: "com.dynamicnotch.brightness.worker", qos: .userInteractive)
+    private let workerQueue = DispatchQueue(label: "com.dynamicnotch.brightness.worker", qos: .utility)
     private var pollTimer: DispatchSourceTimer?
+    private var currentPollIntervalMs: Int = 0
+    private var isControlCenterActive: Bool = false
+    private var burstDeadline: Date = .distantPast
+    private var systemKeyMonitorGlobal: Any?
+    private var systemKeyMonitorLocal: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var lastReportedBrightness: Float = -1.0
-    private var lastActivityTime: Date = .distantPast
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
+    private var isWorkerPollingAllowed: Bool = true
 
     /// Threshold for detecting genuine display brightness adjustments (0.009 ≈ 0.9%).
     private let stepThreshold: Float = 0.009
 
     // MARK: - Init / Deinit
 
-    init() {
+    init(autoStart: Bool = true) {
+        isLifecycleStarted = autoStart
+        guard autoStart else { return }
         loadDisplayServices()
         if getBrightnessFunc != nil {
             seedInitialBrightness()
             startPolling()
         }
-        setupDisplaySleepObservers()
+        attachMonitorsAndObservers()
     }
 
     deinit {
         pollTimer?.cancel()
         pollTimer = nil
+        detachMonitorsAndObservers()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if getBrightnessFunc == nil {
+            loadDisplayServices()
+        }
+        attachMonitorsAndObservers()
+        if !isLifecyclePaused && getBrightnessFunc != nil {
+            seedInitialBrightness()
+            startPolling()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        detachMonitorsAndObservers()
+        stopPolling()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            stopPolling()
+        } else if isLifecycleStarted && getBrightnessFunc != nil {
+            seedInitialBrightness()
+            startPolling()
+        }
+    }
+
+    private func attachMonitorsAndObservers() {
+        if workspaceObservers.isEmpty {
+            setupDisplaySleepObservers()
+        }
+        if systemKeyMonitorGlobal == nil && systemKeyMonitorLocal == nil {
+            setupSystemBrightnessKeyMonitor()
+        }
+    }
+
+    private func detachMonitorsAndObservers() {
+        if let monitor = systemKeyMonitorGlobal {
+            NSEvent.removeMonitor(monitor)
+            systemKeyMonitorGlobal = nil
+        }
+        if let monitor = systemKeyMonitorLocal {
+            NSEvent.removeMonitor(monitor)
+            systemKeyMonitorLocal = nil
+        }
         let wsCenter = NSWorkspace.shared.notificationCenter
         for observer in workspaceObservers {
             wsCenter.removeObserver(observer)
@@ -62,6 +126,7 @@ final class BrightnessObserver: ObservableObject {
     // MARK: - Framework Binding
 
     private func loadDisplayServices() {
+        guard getBrightnessFunc == nil else { return }
         guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) else {
             return
         }
@@ -76,11 +141,14 @@ final class BrightnessObserver: ObservableObject {
     // MARK: - Manual Control
 
     func setBrightness(_ newBrightness: Float) {
+        if getBrightnessFunc == nil {
+            loadDisplayServices()
+        }
         let clamped = max(0.0, min(1.0, newBrightness))
         workerQueue.async { [weak self] in
             guard let self, let setBrightness = self.setBrightnessFunc else { return }
             self.lastReportedBrightness = clamped
-            self.lastActivityTime = Date()
+            self.burstDeadline = Date().addingTimeInterval(2.0)
             let displayID = CGMainDisplayID()
             let status = setBrightness(displayID, clamped)
             if status == 0 {
@@ -110,11 +178,77 @@ final class BrightnessObserver: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.getBrightnessFunc != nil else { return }
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused, self.getBrightnessFunc != nil else { return }
             self.seedInitialBrightness()
             self.startPolling()
         }
-        workspaceObservers.append(contentsOf: [sleepObs, wakeObs])
+        let activateObs = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let isCC = app?.bundleIdentifier == "com.apple.controlcenter"
+            self?.setControlCenterActive(isCC)
+        }
+        let deactivateObs = wsCenter.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if app?.bundleIdentifier == "com.apple.controlcenter" {
+                self?.setControlCenterActive(false)
+            }
+        }
+        workspaceObservers.append(contentsOf: [sleepObs, wakeObs, activateObs, deactivateObs])
+    }
+
+    private func setupSystemBrightnessKeyMonitor() {
+        let handleEvent: (NSEvent) -> Void = { [weak self] event in
+            guard event.subtype.rawValue == 8 else { return } // NX_SUBTYPE_AUX_CONTROL_BUTTONS
+            let data1 = event.data1
+            let keyCode = Int32((data1 & 0xFFFF0000) >> 16)
+            let keyFlags = (data1 & 0x0000FFFF)
+            let keyState = (keyFlags & 0xFF00) >> 8
+            guard keyState == 0x0A else { return } // Key down
+
+            // 2 = NX_KEYTYPE_BRIGHTNESS_UP, 3 = NX_KEYTYPE_BRIGHTNESS_DOWN
+            if keyCode == 2 || keyCode == 3 {
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                self.triggerBurstPolling(duration: 2.5)
+            }
+        }
+
+        systemKeyMonitorGlobal = NSEvent.addGlobalMonitorForEvents(matching: .systemDefined) { event in
+            handleEvent(event)
+        }
+        systemKeyMonitorLocal = NSEvent.addLocalMonitorForEvents(matching: .systemDefined) { event in
+            handleEvent(event)
+            return event
+        }
+    }
+
+    private func setControlCenterActive(_ active: Bool) {
+        guard getBrightnessFunc != nil, isLifecycleStarted && !isLifecyclePaused else { return }
+        workerQueue.async { [weak self] in
+            guard let self, self.isWorkerPollingAllowed, self.isControlCenterActive != active else { return }
+            self.isControlCenterActive = active
+            self.reschedulePollTimerOnWorker()
+        }
+    }
+
+    private func triggerBurstPolling(duration: TimeInterval) {
+        guard getBrightnessFunc != nil, isLifecycleStarted && !isLifecyclePaused else { return }
+        workerQueue.async { [weak self] in
+            guard let self, self.isWorkerPollingAllowed else { return }
+            self.burstDeadline = max(self.burstDeadline, Date().addingTimeInterval(duration))
+            self.reschedulePollTimerOnWorker()
+        }
+        workerQueue.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+            guard let self, self.isWorkerPollingAllowed else { return }
+            self.evaluateBrightnessOnWorker()
+        }
     }
 
     private func readCurrentBrightness() -> Float? {
@@ -144,26 +278,43 @@ final class BrightnessObserver: ObservableObject {
         guard getBrightnessFunc != nil else { return }
         workerQueue.async { [weak self] in
             guard let self else { return }
-            self.pollTimer?.cancel()
-            let timer = DispatchSource.makeTimerSource(queue: self.workerQueue)
-            // Adaptive 100ms background polling keeps F1/F2 keys instant without blocking Main RunLoop
-            timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(25))
-            timer.setEventHandler { [weak self] in
-                self?.evaluateBrightnessOnWorker()
-            }
-            timer.resume()
-            self.pollTimer = timer
+            self.isWorkerPollingAllowed = true
+            self.reschedulePollTimerOnWorker()
         }
+    }
+
+    private func reschedulePollTimerOnWorker() {
+        guard isWorkerPollingAllowed else { return }
+        let isBurst = isControlCenterActive || Date() < burstDeadline
+        let targetIntervalMs = isBurst ? 120 : 1500
+        let leewayMs = isBurst ? 30 : 400
+        guard pollTimer == nil || currentPollIntervalMs != targetIntervalMs else { return }
+
+        pollTimer?.cancel()
+        currentPollIntervalMs = targetIntervalMs
+        let timer = DispatchSource.makeTimerSource(queue: workerQueue)
+        timer.schedule(deadline: .now() + .milliseconds(targetIntervalMs), repeating: .milliseconds(targetIntervalMs), leeway: .milliseconds(leewayMs))
+        timer.setEventHandler { [weak self] in
+            self?.evaluateBrightnessOnWorker()
+        }
+        timer.resume()
+        pollTimer = timer
     }
 
     private func stopPolling() {
         workerQueue.async { [weak self] in
+            self?.isWorkerPollingAllowed = false
             self?.pollTimer?.cancel()
             self?.pollTimer = nil
+            self?.currentPollIntervalMs = 0
         }
     }
 
     private func evaluateBrightnessOnWorker() {
+        if !isControlCenterActive && currentPollIntervalMs < 1500 && Date() >= burstDeadline {
+            reschedulePollTimerOnWorker()
+        }
+
         guard let current = readCurrentBrightness() else { return }
 
         // Initial baseline seed
@@ -181,7 +332,8 @@ final class BrightnessObserver: ObservableObject {
 
         if delta >= stepThreshold {
             lastReportedBrightness = current
-            lastActivityTime = Date()
+            burstDeadline = max(burstDeadline, Date().addingTimeInterval(1.5))
+            reschedulePollTimerOnWorker()
             DispatchQueue.main.async {
                 if abs(self.brightness - current) >= 0.001 {
                     self.brightness = current

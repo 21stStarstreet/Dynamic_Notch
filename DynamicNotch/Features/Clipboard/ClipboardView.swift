@@ -30,7 +30,6 @@ struct ClipboardView: View {
     }
 
     @State private var selectedItemID: UUID? = nil
-    @State private var isHoveringClear: Bool = false
     @State private var isHoveringHero: Bool = false
     @State private var copiedItemID: UUID? = nil
 
@@ -51,22 +50,20 @@ struct ClipboardView: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { timeline in
-            VStack(alignment: .leading, spacing: 8) {
-                headerBar
+        VStack(alignment: .leading, spacing: 8) {
+            headerBar
 
-                if items.isEmpty {
-                    emptyHeroStage
-                } else if let focused = focusedItem {
-                    focusedHeroStage(item: focused, now: timeline.date)
+            if items.isEmpty {
+                emptyHeroStage
+            } else if let focused = focusedItem {
+                focusedHeroStage(item: focused)
 
-                    if items.count >= 2 {
-                        selectorRail(now: timeline.date)
-                    }
+                if items.count >= 2 {
+                    selectorRail
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             if selectedItemID == nil || !items.contains(where: { $0.id == selectedItemID }) {
                 selectedItemID = items.first?.id
@@ -93,38 +90,10 @@ struct ClipboardView: View {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
                     )
-                // Liquid Glass variant (preserved):
-                // RoundedRectangle(cornerRadius: 7, style: .continuous)
-                //     .fill(
-                //         LinearGradient(
-                //             colors: [
-                //                 Color.white.opacity(0.20),
-                //                 Color.white.opacity(0.06)
-                //             ],
-                //             startPoint: .topLeading,
-                //             endPoint: .bottomTrailing
-                //         )
-                //     )
-                //     .overlay(
-                //         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                //             .strokeBorder(
-                //                 LinearGradient(
-                //                     colors: [
-                //                         Color.white.opacity(0.38),
-                //                         Color.white.opacity(0.12)
-                //                     ],
-                //                     startPoint: .topLeading,
-                //                     endPoint: .bottomTrailing
-                //                 ),
-                //                 lineWidth: 0.6
-                //             )
-                //     )
 
                 Image(systemName: "doc.on.clipboard.fill")
                     .font(.system(size: 11.0, weight: .semibold))
                     .foregroundColor(Color(red: 0.30, green: 0.66, blue: 1.0))
-                    // Liquid Glass tint (preserved):
-                    // .foregroundColor(Color(red: 0.36, green: 0.72, blue: 1.0))
             }
             .frame(width: 24, height: 24)
 
@@ -141,8 +110,6 @@ struct ClipboardView: View {
                         .font(.system(size: 11.5, weight: .regular))
                         .monospacedDigit()
                         .foregroundColor(.white.opacity(0.46))
-                        // Liquid Glass opacity (preserved):
-                        // .foregroundColor(.white.opacity(0.52))
                         .lineLimit(1)
                 }
             }
@@ -150,64 +117,17 @@ struct ClipboardView: View {
             Spacer(minLength: 8)
 
             if !items.isEmpty {
-                Button {
-                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                AppleTintedCapsuleButton(
+                    title: isTurkish ? "Temizle" : "Clear",
+                    systemImage: "trash",
+                    role: .destructive,
+                    size: .mini,
+                    fillsWidth: false
+                ) {
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                         observer.clearAll()
                         selectedItemID = nil
                         onDismiss()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(isTurkish ? "Temizle" : "Clear")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundColor(.white.opacity(isHoveringClear ? 0.94 : 0.60))
-                    // Liquid Glass foreground (preserved):
-                    // .foregroundColor(.white.opacity(isHoveringClear ? 0.96 : 0.68))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(isHoveringClear ? 0.16 : 0.08))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(Color.white.opacity(isHoveringClear ? 0.24 : 0.12), lineWidth: 0.5)
-                            )
-                        // Liquid Glass Clear capsule (preserved):
-                        // Capsule(style: .continuous)
-                        //     .fill(
-                        //         LinearGradient(
-                        //             colors: [
-                        //                 Color.white.opacity(isHoveringClear ? 0.22 : 0.12),
-                        //                 Color.white.opacity(isHoveringClear ? 0.08 : 0.04)
-                        //             ],
-                        //             startPoint: .top,
-                        //             endPoint: .bottom
-                        //         )
-                        //     )
-                        //     .overlay(
-                        //         Capsule(style: .continuous)
-                        //             .strokeBorder(
-                        //                 LinearGradient(
-                        //                     colors: [
-                        //                         Color.white.opacity(isHoveringClear ? 0.36 : 0.22),
-                        //                         Color.white.opacity(0.08)
-                        //                     ],
-                        //                     startPoint: .topLeading,
-                        //                     endPoint: .bottomTrailing
-                        //                 ),
-                        //                 lineWidth: 0.6
-                        //             )
-                        //     )
-                    )
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        isHoveringClear = hovering
                     }
                 }
             }
@@ -227,19 +147,16 @@ struct ClipboardView: View {
             Image(systemName: "doc.on.clipboard")
                 .font(.system(size: 20, weight: .regular))
                 .foregroundColor(.white.opacity(0.32))
-                // Liquid Glass opacity (preserved): .foregroundColor(.white.opacity(0.38))
 
             Text(isTurkish ? "Pano Geçmişi Boş" : "Clipboard is Empty")
                 .font(.system(size: 13.0, weight: .semibold))
                 .foregroundColor(.white.opacity(0.86))
-                // Liquid Glass opacity (preserved): .foregroundColor(.white.opacity(0.90))
 
             Text(isTurkish
                  ? "Kopyaladığınız metin, görsel, bağlantı veya dosyalar burada görünür."
                  : "Text, images, links, and files you copy appear here.")
                 .font(.system(size: 11.5, weight: .regular))
                 .foregroundColor(.white.opacity(0.46))
-                // Liquid Glass opacity (preserved): .foregroundColor(.white.opacity(0.54))
                 .lineLimit(1)
         }
         .padding(.horizontal, 16)
@@ -262,27 +179,6 @@ struct ClipboardView: View {
                 Color.white.opacity(0.02)
             }
             .environment(\.colorScheme, .dark)
-            // Liquid Glass emptyHeroStage surface (preserved):
-            // ZStack {
-            //     LinearGradient(
-            //         colors: [
-            //             Color.white.opacity(0.09),
-            //             Color.white.opacity(0.025),
-            //             Color.white.opacity(0.05)
-            //         ],
-            //         startPoint: .topLeading,
-            //         endPoint: .bottomTrailing
-            //     )
-            //
-            //     LinearGradient(
-            //         colors: [
-            //             Color.white.opacity(0.08),
-            //             Color.clear
-            //         ],
-            //         startPoint: .top,
-            //         endPoint: UnitPoint(x: 0.5, y: 0.34)
-            //     )
-            // }
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -298,26 +194,12 @@ struct ClipboardView: View {
                     ),
                     lineWidth: 0.6
                 )
-            // Liquid Glass emptyHeroStage border (preserved):
-            // RoundedRectangle(cornerRadius: 16, style: .continuous)
-            //     .strokeBorder(
-            //         LinearGradient(
-            //             stops: [
-            //                 .init(color: .white.opacity(0.34), location: 0.0),
-            //                 .init(color: .white.opacity(0.10), location: 0.52),
-            //                 .init(color: .white.opacity(0.20), location: 1.0)
-            //             ],
-            //             startPoint: .topLeading,
-            //             endPoint: .bottomTrailing
-            //         ),
-            //         lineWidth: 0.75
-            //     )
         )
     }
 
     // MARK: - Spotlight Focused Hero Stage (Concentric 16pt Frosted Dark Glass)
 
-    private func focusedHeroStage(item: ClipboardObserver.ClipboardItem, now: Date) -> some View {
+    private func focusedHeroStage(item: ClipboardObserver.ClipboardItem) -> some View {
         let isSingle = items.count == 1
         let heroHeight: CGFloat = isSingle ? 120.0 : 104.0
         let isCopied = copiedItemID == item.id
@@ -329,7 +211,6 @@ struct ClipboardView: View {
                     item: item,
                     preview: preview,
                     heroHeight: heroHeight,
-                    now: now,
                     isCopied: isCopied
                 )
             } else {
@@ -338,14 +219,12 @@ struct ClipboardView: View {
                     singleFileHeroBody(
                         item: item,
                         url: url,
-                        now: now,
                         isCopied: isCopied
                     )
                 case .files(let urls):
                     multiFileHeroBody(
                         item: item,
                         urls: urls,
-                        now: now,
                         isCopied: isCopied
                     )
                 case .url(let url):
@@ -353,7 +232,6 @@ struct ClipboardView: View {
                         item: item,
                         url: url,
                         isSingle: isSingle,
-                        now: now,
                         isCopied: isCopied
                     )
                 case .text(let fullText):
@@ -361,7 +239,6 @@ struct ClipboardView: View {
                         item: item,
                         fullText: fullText,
                         isSingle: isSingle,
-                        now: now,
                         isCopied: isCopied
                     )
                 case .image:
@@ -369,7 +246,6 @@ struct ClipboardView: View {
                         item: item,
                         fullText: item.displayName,
                         isSingle: isSingle,
-                        now: now,
                         isCopied: isCopied
                     )
                 }
@@ -378,8 +254,6 @@ struct ClipboardView: View {
         .frame(maxWidth: .infinity)
         .frame(height: heroHeight)
         .background(frostedHeroSurface(for: item, isImage: isImage))
-        // Liquid Glass surface variant (preserved):
-        // .background(liquidGlassHeroSurface(for: item, isImage: isImage))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(heroBorder(isCopied: isCopied))
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -412,57 +286,6 @@ struct ClipboardView: View {
         .environment(\.colorScheme, .dark)
     }
 
-    // MARK: - Preserved Liquid Glass Hero Surface (Commented out for classic pure-black notch)
-//    private func liquidGlassHeroSurface(for item: ClipboardObserver.ClipboardItem, isImage: Bool) -> some View {
-//        ZStack {
-//            if isImage, let preview = item.preview {
-//                GeometryReader { geo in
-//                    Image(nsImage: preview)
-//                        .resizable()
-//                        .aspectRatio(contentMode: .fill)
-//                        .frame(width: geo.size.width, height: geo.size.height)
-//                        .saturation(1.35)
-//                        .blur(radius: 30)
-//                        .scaleEffect(1.20)
-//                        .opacity(0.24)
-//                }
-//                .clipped()
-//                .drawingGroup()
-//            } else if case .url = item.type {
-//                RadialGradient(
-//                    colors: [
-//                        Color(red: 0.24, green: 0.62, blue: 1.0).opacity(0.15),
-//                        Color.clear
-//                    ],
-//                    center: UnitPoint(x: 0.12, y: 0.50),
-//                    startRadius: 8,
-//                    endRadius: 210
-//                )
-//            }
-//
-//            // Clear translucent optical glass sheen
-//            LinearGradient(
-//                colors: [
-//                    Color.white.opacity(isHoveringHero ? 0.13 : 0.09),
-//                    Color.white.opacity(isHoveringHero ? 0.04 : 0.025),
-//                    Color.white.opacity(isHoveringHero ? 0.07 : 0.05)
-//                ],
-//                startPoint: .topLeading,
-//                endPoint: .bottomTrailing
-//            )
-//
-//            // Top optical meniscus specular highlight
-//            LinearGradient(
-//                colors: [
-//                    Color.white.opacity(isHoveringHero ? 0.11 : 0.08),
-//                    Color.clear
-//                ],
-//                startPoint: .top,
-//                endPoint: UnitPoint(x: 0.5, y: 0.34)
-//            )
-//        }
-//    }
-
     private func heroBorder(isCopied: Bool) -> some View {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
             .strokeBorder(
@@ -489,26 +312,6 @@ struct ClipboardView: View {
                     ),
                 lineWidth: isCopied ? 1.0 : 0.6
             )
-        // Liquid Glass heroBorder (preserved):
-        // RoundedRectangle(cornerRadius: 16, style: .continuous)
-        //     .strokeBorder(
-        //         LinearGradient(
-        //             stops: isCopied
-        //                 ? [
-        //                     .init(color: Color(red: 0.28, green: 0.90, blue: 0.56).opacity(0.90), location: 0.0),
-        //                     .init(color: Color(red: 0.20, green: 0.84, blue: 0.48).opacity(0.36), location: 0.5),
-        //                     .init(color: Color(red: 0.24, green: 0.86, blue: 0.52).opacity(0.62), location: 1.0)
-        //                 ]
-        //                 : [
-        //                     .init(color: Color.white.opacity(isHoveringHero ? 0.46 : 0.36), location: 0.0),
-        //                     .init(color: Color.white.opacity(0.10), location: 0.52),
-        //                     .init(color: Color.white.opacity(isHoveringHero ? 0.26 : 0.20), location: 1.0)
-        //                 ],
-        //             startPoint: .topLeading,
-        //             endPoint: .bottomTrailing
-        //         ),
-        //         lineWidth: isCopied ? 1.0 : 0.75
-        //     )
     }
 
     // MARK: - Hero Layout 1: Image Preview
@@ -517,26 +320,24 @@ struct ClipboardView: View {
         item: ClipboardObserver.ClipboardItem,
         preview: NSImage,
         heroHeight: CGFloat,
-        now: Date,
         isCopied: Bool
     ) -> some View {
         let thumbHeight = heroHeight - 16.0
         let thumbWidth: CGFloat = items.count == 1 ? 132.0 : 114.0
-        let relTime = Self.relativeTimeText(for: item.copiedDate, now: now, isTurkish: isTurkish)
 
         let isRawClipboardImage: Bool
-        let subtitle: String
+        let subtitlePrefix: String
         if case .file(let url) = item.type {
             isRawClipboardImage = false
             let folder = url.deletingLastPathComponent().lastPathComponent
             if !folder.isEmpty {
-                subtitle = "\(item.detailText) • \(folder) • \(relTime)"
+                subtitlePrefix = "\(item.detailText) • \(folder)"
             } else {
-                subtitle = "\(item.detailText) • \(relTime)"
+                subtitlePrefix = item.detailText
             }
         } else {
             isRawClipboardImage = true
-            subtitle = "\(item.detailText) • \(relTime)"
+            subtitlePrefix = item.detailText
         }
 
         return HStack(spacing: 12) {
@@ -575,12 +376,16 @@ struct ClipboardView: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
 
-                Text(subtitle)
-                    .font(.system(size: 11.0, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.56))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                ClipboardRelativeTimeText(
+                    prefix: subtitlePrefix,
+                    copiedDate: item.copiedDate,
+                    isTurkish: isTurkish
+                )
+                .font(.system(size: 11.0, weight: .regular))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.56))
+                .lineLimit(1)
+                .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -598,14 +403,12 @@ struct ClipboardView: View {
     private func singleFileHeroBody(
         item: ClipboardObserver.ClipboardItem,
         url: URL,
-        now: Date,
         isCopied: Bool
     ) -> some View {
-        let relTime = Self.relativeTimeText(for: item.copiedDate, now: now, isTurkish: isTurkish)
         let folderName = url.deletingLastPathComponent().lastPathComponent
-        let metadata = folderName.isEmpty
-            ? "\(item.detailText) • \(relTime)"
-            : "\(item.detailText) • \(folderName) • \(relTime)"
+        let metadataPrefix = folderName.isEmpty
+            ? item.detailText
+            : "\(item.detailText) • \(folderName)"
 
         return HStack(spacing: 12) {
             Group {
@@ -638,12 +441,16 @@ struct ClipboardView: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
 
-                Text(metadata)
-                    .font(.system(size: 11.0, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.56))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                ClipboardRelativeTimeText(
+                    prefix: metadataPrefix,
+                    copiedDate: item.copiedDate,
+                    isTurkish: isTurkish
+                )
+                .font(.system(size: 11.0, weight: .regular))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.56))
+                .lineLimit(1)
+                .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -660,10 +467,8 @@ struct ClipboardView: View {
     private func multiFileHeroBody(
         item: ClipboardObserver.ClipboardItem,
         urls: [URL],
-        now: Date,
         isCopied: Bool
     ) -> some View {
-        let relTime = Self.relativeTimeText(for: item.copiedDate, now: now, isTurkish: isTurkish)
         let previewNames = Self.multiFileNamesSummary(urls)
 
         return HStack(spacing: 12) {
@@ -684,11 +489,15 @@ struct ClipboardView: View {
                         .truncationMode(.tail)
                 }
 
-                Text("\(item.detailText) • \(relTime)")
-                    .font(.system(size: 11.0, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.48))
-                    .lineLimit(1)
+                ClipboardRelativeTimeText(
+                    prefix: item.detailText,
+                    copiedDate: item.copiedDate,
+                    isTurkish: isTurkish
+                )
+                .font(.system(size: 11.0, weight: .regular))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.48))
+                .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -706,12 +515,9 @@ struct ClipboardView: View {
         item: ClipboardObserver.ClipboardItem,
         url: URL,
         isSingle: Bool,
-        now: Date,
         isCopied: Bool
     ) -> some View {
-        let relTime = Self.relativeTimeText(for: item.copiedDate, now: now, isTurkish: isTurkish)
-
-        return HStack(spacing: 12) {
+        HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(Color(red: 0.22, green: 0.56, blue: 1.0).opacity(0.18))
@@ -719,38 +525,10 @@ struct ClipboardView: View {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .strokeBorder(Color(red: 0.35, green: 0.70, blue: 1.0).opacity(0.28), lineWidth: 0.5)
                     )
-                // Liquid Glass URL squircle (preserved):
-                // RoundedRectangle(cornerRadius: 11, style: .continuous)
-                //     .fill(
-                //         LinearGradient(
-                //             colors: [
-                //                 Color(red: 0.28, green: 0.64, blue: 1.0).opacity(0.28),
-                //                 Color(red: 0.18, green: 0.48, blue: 0.96).opacity(0.14)
-                //             ],
-                //             startPoint: .topLeading,
-                //             endPoint: .bottomTrailing
-                //         )
-                //     )
-                //     .overlay(
-                //         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                //             .strokeBorder(
-                //                 LinearGradient(
-                //                     colors: [
-                //                         Color(red: 0.48, green: 0.80, blue: 1.0).opacity(0.55),
-                //                         Color(red: 0.30, green: 0.64, blue: 1.0).opacity(0.20)
-                //                     ],
-                //                     startPoint: .topLeading,
-                //                     endPoint: .bottomTrailing
-                //                 ),
-                //                 lineWidth: 0.65
-                //             )
-                //     )
 
                 Image(systemName: "safari.fill")
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundColor(Color(red: 0.32, green: 0.68, blue: 1.0))
-                    // Liquid Glass tint (preserved):
-                    // .foregroundColor(Color(red: 0.38, green: 0.74, blue: 1.0))
             }
             .frame(width: 48, height: 48)
 
@@ -766,11 +544,15 @@ struct ClipboardView: View {
                     .lineLimit(isSingle ? 2 : 1)
                     .truncationMode(.middle)
 
-                Text("\(isTurkish ? "Web Bağlantısı" : "Web Link") • \(relTime)")
-                    .font(.system(size: 11.0, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.46))
-                    .lineLimit(1)
+                ClipboardRelativeTimeText(
+                    prefix: isTurkish ? "Web Bağlantısı" : "Web Link",
+                    copiedDate: item.copiedDate,
+                    isTurkish: isTurkish
+                )
+                .font(.system(size: 11.0, weight: .regular))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.46))
+                .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -781,7 +563,6 @@ struct ClipboardView: View {
                     Image(systemName: "arrow.up.forward")
                         .font(.system(size: 11.0, weight: .semibold))
                         .foregroundColor(.white.opacity(0.86))
-                        // Liquid Glass opacity (preserved): .foregroundColor(.white.opacity(0.92))
                         .frame(width: 28, height: 28)
                         .background(
                             Circle()
@@ -790,32 +571,6 @@ struct ClipboardView: View {
                                     Circle()
                                         .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
                                 )
-                            // Liquid Glass open-in-browser circle (preserved):
-                            // Circle()
-                            //     .fill(
-                            //         LinearGradient(
-                            //             colors: [
-                            //                 Color.white.opacity(0.20),
-                            //                 Color.white.opacity(0.08)
-                            //             ],
-                            //             startPoint: .top,
-                            //             endPoint: .bottom
-                            //         )
-                            //     )
-                            //     .overlay(
-                            //         Circle()
-                            //             .strokeBorder(
-                            //                 LinearGradient(
-                            //                     colors: [
-                            //                         Color.white.opacity(0.36),
-                            //                         Color.white.opacity(0.12)
-                            //                     ],
-                            //                     startPoint: .topLeading,
-                            //                     endPoint: .bottomTrailing
-                            //                 ),
-                            //                 lineWidth: 0.6
-                            //             )
-                            //     )
                         )
                 }
                 .buttonStyle(.plain)
@@ -836,12 +591,10 @@ struct ClipboardView: View {
         item: ClipboardObserver.ClipboardItem,
         fullText: String,
         isSingle: Bool,
-        now: Date,
         isCopied: Bool
     ) -> some View {
-        let isCode = Self.isLikelyCode(fullText)
+        let isCode = item.isLikelyCode
         let previewString = Self.cleanedPreviewText(fullText)
-        let relTime = Self.relativeTimeText(for: item.copiedDate, now: now, isTurkish: isTurkish)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -853,11 +606,15 @@ struct ClipboardView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.80))
 
-                Text("• \(item.detailText) • \(relTime)")
-                    .font(.system(size: 11.0, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.48))
-                    .lineLimit(1)
+                ClipboardRelativeTimeText(
+                    prefix: "• \(item.detailText)",
+                    copiedDate: item.copiedDate,
+                    isTurkish: isTurkish
+                )
+                .font(.system(size: 11.0, weight: .regular))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.48))
+                .lineLimit(1)
 
                 Spacer(minLength: 6)
 
@@ -896,7 +653,6 @@ struct ClipboardView: View {
                     .lineLimit(1)
             }
             .foregroundColor(isCopied ? .white : .white.opacity(0.92))
-            // Liquid Glass opacity (preserved): .foregroundColor(isCopied ? .white : .white.opacity(0.94))
             .padding(.horizontal, compact ? 9 : 11)
             .frame(height: compact ? 24 : 28)
             .background(
@@ -915,42 +671,6 @@ struct ClipboardView: View {
                                 lineWidth: 0.5
                             )
                     )
-                // Liquid Glass copyActionButton (preserved):
-                // Capsule(style: .continuous)
-                //     .fill(
-                //         LinearGradient(
-                //             colors: isCopied
-                //                 ? [
-                //                     Color(red: 0.22, green: 0.84, blue: 0.48),
-                //                     Color(red: 0.14, green: 0.68, blue: 0.38)
-                //                 ]
-                //                 : [
-                //                     Color.white.opacity(0.22),
-                //                     Color.white.opacity(0.09)
-                //                 ],
-                //             startPoint: .top,
-                //             endPoint: .bottom
-                //         )
-                //     )
-                //     .overlay(
-                //         Capsule(style: .continuous)
-                //             .strokeBorder(
-                //                 LinearGradient(
-                //                     colors: isCopied
-                //                         ? [
-                //                             Color(red: 0.42, green: 0.96, blue: 0.66).opacity(0.80),
-                //                             Color(red: 0.20, green: 0.80, blue: 0.46).opacity(0.35)
-                //                         ]
-                //                         : [
-                //                             Color.white.opacity(0.38),
-                //                             Color.white.opacity(0.12)
-                //                         ],
-                //                     startPoint: .topLeading,
-                //                     endPoint: .bottomTrailing
-                //                 ),
-                //                 lineWidth: 0.6
-                //             )
-                //     )
             )
         }
         .buttonStyle(.plain)
@@ -959,14 +679,13 @@ struct ClipboardView: View {
 
     // MARK: - Concentric Quick-Selector Rail (48pt Outer / 4pt Inset -> 12pt Tiles)
 
-    private func selectorRail(now: Date) -> some View {
+    private var selectorRail: some View {
         Group {
             if items.count <= 3 {
                 HStack(spacing: 5) {
                     ForEach(items) { item in
                         ClipboardSelectorTile(
                             item: item,
-                            now: now,
                             isSelected: focusedItem?.id == item.id,
                             isCopiedFeedback: copiedItemID == item.id,
                             isTurkish: isTurkish,
@@ -984,11 +703,10 @@ struct ClipboardView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
+                        LazyHStack(spacing: 5) {
                             ForEach(items) { item in
                                 ClipboardSelectorTile(
                                     item: item,
-                                    now: now,
                                     isSelected: focusedItem?.id == item.id,
                                     isCopiedFeedback: copiedItemID == item.id,
                                     isTurkish: isTurkish,
@@ -1024,18 +742,6 @@ struct ClipboardView: View {
                 Color.white.opacity(0.015)
             }
             .environment(\.colorScheme, .dark)
-            // Liquid Glass selectorRail surface (preserved):
-            // ZStack {
-            //     Color.black.opacity(0.16)
-            //     LinearGradient(
-            //         colors: [
-            //             Color.white.opacity(0.05),
-            //             Color.white.opacity(0.015)
-            //         ],
-            //         startPoint: .top,
-            //         endPoint: .bottom
-            //     )
-            // }
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -1051,20 +757,6 @@ struct ClipboardView: View {
                     ),
                     lineWidth: 0.6
                 )
-            // Liquid Glass selectorRail border (preserved):
-            // RoundedRectangle(cornerRadius: 16, style: .continuous)
-            //     .strokeBorder(
-            //         LinearGradient(
-            //             stops: [
-            //                 .init(color: .white.opacity(0.24), location: 0.0),
-            //                 .init(color: .white.opacity(0.07), location: 0.55),
-            //                 .init(color: .white.opacity(0.14), location: 1.0)
-            //             ],
-            //             startPoint: .topLeading,
-            //             endPoint: .bottomTrailing
-            //         ),
-            //         lineWidth: 0.65
-            //     )
         )
         .onHover { hovering in
             NotchViewModel.shared?.setHoveringInteractiveScrollZone(hovering)
@@ -1157,13 +849,7 @@ struct ClipboardView: View {
     }
 
     static func isLikelyCode(_ text: String) -> Bool {
-        let indicators = ["func ", "struct ", "class ", "import ", "let ", "var ", "const ", "return ", "=>", "{", "}", "();", "def ", "#include"]
-        var score = 0
-        for token in indicators where text.contains(token) {
-            score += 1
-            if score >= 2 { return true }
-        }
-        return false
+        ClipboardObserver.ClipboardItem.detectIsLikelyCode(text)
     }
 
     private static func multiFileNamesSummary(_ urls: [URL]) -> String {
@@ -1176,12 +862,37 @@ struct ClipboardView: View {
     }
 }
 
+private struct ClipboardRelativeTimeText: View {
+    let prefix: String?
+    let copiedDate: Date
+    let isTurkish: Bool
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
+
+    var body: some View {
+        if isNotchContentVisible {
+            TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                timeText(for: timeline.date)
+            }
+        } else {
+            timeText(for: Date())
+        }
+    }
+
+    private func timeText(for now: Date) -> Text {
+        let relTime = ClipboardView.relativeTimeText(for: copiedDate, now: now, isTurkish: isTurkish)
+        if let prefix, !prefix.isEmpty {
+            return Text("\(prefix) • \(relTime)")
+        } else {
+            return Text(relTime)
+        }
+    }
+}
+
 // MARK: - Concentric Selector Strip Tile (12pt Radius inside 16pt Rail)
 
 private struct ClipboardSelectorTile: View {
 
     let item: ClipboardObserver.ClipboardItem
-    let now: Date
     let isSelected: Bool
     let isCopiedFeedback: Bool
     let isTurkish: Bool
@@ -1204,12 +915,16 @@ private struct ClipboardSelectorTile: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text(tileSubtitle)
-                    .font(.system(size: 10.5, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(isSelected ? 0.56 : 0.42))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                ClipboardRelativeTimeText(
+                    prefix: tileSubtitlePrefix,
+                    copiedDate: item.copiedDate,
+                    isTurkish: isTurkish
+                )
+                .font(.system(size: 10.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(isSelected ? 0.56 : 0.42))
+                .lineLimit(1)
+                .truncationMode(.tail)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1285,36 +1000,8 @@ private struct ClipboardSelectorTile: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            // Liquid Glass selected tileBackground (preserved):
-            // ZStack {
-            //     LinearGradient(
-            //         colors: [
-            //             Color.white.opacity(isHovering ? 0.24 : 0.20),
-            //             Color.white.opacity(0.08)
-            //         ],
-            //         startPoint: .top,
-            //         endPoint: .bottom
-            //     )
-            //     LinearGradient(
-            //         colors: [
-            //             Color.white.opacity(0.10),
-            //             Color.clear
-            //         ],
-            //         startPoint: .top,
-            //         endPoint: .center
-            //     )
-            // }
         } else {
             Color.white.opacity(isHovering ? 0.08 : 0.0)
-            // Liquid Glass unselected tileBackground (preserved):
-            // LinearGradient(
-            //     colors: [
-            //         Color.white.opacity(isHovering ? 0.11 : 0.0),
-            //         Color.white.opacity(isHovering ? 0.04 : 0.0)
-            //     ],
-            //     startPoint: .top,
-            //     endPoint: .bottom
-            // )
         }
     }
 
@@ -1328,26 +1015,6 @@ private struct ClipboardSelectorTile: View {
                         : Color.white.opacity(isHovering ? 0.11 : 0.0)),
                 lineWidth: isCopiedFeedback ? 0.8 : 0.5
             )
-        // Liquid Glass tileBorder (preserved):
-        // RoundedRectangle(cornerRadius: 12, style: .continuous)
-        //     .strokeBorder(
-        //         isCopiedFeedback
-        //             ? AnyShapeStyle(Color(red: 0.24, green: 0.88, blue: 0.52).opacity(0.75))
-        //             : (isSelected
-        //                 ? AnyShapeStyle(
-        //                     LinearGradient(
-        //                         stops: [
-        //                             .init(color: .white.opacity(0.44), location: 0.0),
-        //                             .init(color: .white.opacity(0.12), location: 0.55),
-        //                             .init(color: .white.opacity(0.22), location: 1.0)
-        //                         ],
-        //                         startPoint: .topLeading,
-        //                         endPoint: .bottomTrailing
-        //                     )
-        //                 )
-        //                 : AnyShapeStyle(Color.white.opacity(isHovering ? 0.18 : 0.0))),
-        //         lineWidth: isCopiedFeedback ? 0.9 : (isSelected ? 0.7 : 0.5)
-        //     )
     }
 
     @ViewBuilder
@@ -1403,8 +1070,8 @@ private struct ClipboardSelectorTile: View {
             case .url:
                 fallbackMiniIcon(symbol: "safari.fill", tint: Color(red: 0.32, green: 0.68, blue: 1.0))
 
-            case .text(let fullText):
-                let isCode = ClipboardView.isLikelyCode(fullText)
+            case .text:
+                let isCode = item.isLikelyCode
                 fallbackMiniIcon(
                     symbol: isCode ? "chevron.left.forwardslash.chevron.right" : "text.alignleft",
                     tint: isCode ? Color(red: 0.35, green: 0.68, blue: 1.0) : .white.opacity(0.78)
@@ -1446,23 +1113,20 @@ private struct ClipboardSelectorTile: View {
         }
     }
 
-    private var tileSubtitle: String {
-        let relTime = ClipboardView.relativeTimeText(for: item.copiedDate, now: now, isTurkish: isTurkish)
+    private var tileSubtitlePrefix: String {
         switch item.type {
         case .files(let urls):
-            let label = isTurkish ? "\(urls.count) Dosya" : "\(urls.count) Files"
-            return "\(label) • \(relTime)"
+            return isTurkish ? "\(urls.count) Dosya" : "\(urls.count) Files"
         case .file:
-            return "\(item.detailText) • \(relTime)"
+            return item.detailText
         case .image:
-            return "\(item.detailText) • \(relTime)"
+            return item.detailText
         case .url:
-            return "\(isTurkish ? "Bağlantı" : "Link") • \(relTime)"
-        case .text(let fullText):
-            let kind = ClipboardView.isLikelyCode(fullText)
+            return isTurkish ? "Bağlantı" : "Link"
+        case .text:
+            return item.isLikelyCode
                 ? (isTurkish ? "Kod" : "Code")
                 : (isTurkish ? "Metin" : "Text")
-            return "\(kind) • \(relTime)"
         }
     }
 }
@@ -1607,16 +1271,29 @@ private struct ClipboardMultiFileIconView: View {
 
 private enum ClipboardDragSupport {
 
+    private static let encodeQueue = DispatchQueue(label: "com.dynamicnotch.clipboard.dragencode", qos: .userInitiated)
+    private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff", "gif", "webp"]
+
     static func itemProvider(for item: ClipboardObserver.ClipboardItem) -> NSItemProvider {
         switch item.type {
         case .file(let url):
             let provider = NSItemProvider(object: url as NSURL)
             provider.suggestedName = url.lastPathComponent
 
-            let imageExtensions = ["png", "jpg", "jpeg", "heic", "tiff", "gif", "webp"]
-            if imageExtensions.contains(url.pathExtension.lowercased()),
-               let image = NSImage(contentsOf: url) {
-                provider.registerObject(image, visibility: .all)
+            let ext = url.pathExtension.lowercased()
+            if imageExtensions.contains(ext) {
+                provider.registerFileRepresentation(forTypeIdentifier: UTType.image.identifier, fileOptions: [], visibility: .all) { completion in
+                    completion(url, false, nil)
+                    return nil
+                }
+                let dataType = UTType(filenameExtension: ext) ?? .image
+                provider.registerDataRepresentation(forTypeIdentifier: dataType.identifier, visibility: .all) { completion in
+                    encodeQueue.async {
+                        let data = try? Data(contentsOf: url)
+                        completion(data, nil)
+                    }
+                    return nil
+                }
             }
             return provider
 
@@ -1652,37 +1329,85 @@ private enum ClipboardDragSupport {
             return provider
 
         case .image:
-            if let image = (item.rawContent as? NSImage) ?? item.preview {
-                if let tempFileURL = temporaryImageURL(for: image, id: item.id) {
-                    let provider = NSItemProvider(object: tempFileURL as NSURL)
-                    provider.suggestedName = "image.png"
-                    provider.registerObject(image, visibility: .all)
+            let itemID = item.id
+            if let stored = item.rawContent as? ClipboardObserver.StoredClipboardImage {
+                let provider = NSItemProvider()
+                provider.suggestedName = "image.png"
 
-                    if let tiff = image.tiffRepresentation,
-                       let bitmap = NSBitmapImageRep(data: tiff),
-                       let pngData = bitmap.representation(using: .png, properties: [:]) {
-                        provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
-                            completion(pngData, nil)
-                            return nil
+                provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { completion in
+                    encodeQueue.async {
+                        if let existingURL = stored.fileURL,
+                           stored.utType == .png,
+                           FileManager.default.fileExists(atPath: existingURL.path) {
+                            completion(existingURL, false, nil)
+                            return
+                        }
+                        let result = resolveStoredPNGDataAndTempURL(for: stored, id: itemID)
+                        completion(result?.fileURL, false, nil)
+                    }
+                    return nil
+                }
+
+                provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+                    encodeQueue.async {
+                        if stored.utType == .png, let raw = readStoredBytes(for: stored) {
+                            completion(raw, nil)
+                            return
+                        }
+                        let result = resolveStoredPNGDataAndTempURL(for: stored, id: itemID)
+                        completion(result?.data, nil)
+                    }
+                    return nil
+                }
+
+                provider.registerDataRepresentation(forTypeIdentifier: UTType.tiff.identifier, visibility: .all) { completion in
+                    encodeQueue.async {
+                        if stored.utType == .tiff, let raw = readStoredBytes(for: stored) {
+                            completion(raw, nil)
+                            return
+                        }
+                        if let raw = readStoredBytes(for: stored), let image = NSImage(data: raw) {
+                            completion(image.tiffRepresentation, nil)
+                        } else {
+                            completion(nil, nil)
                         }
                     }
-
-                    return provider
+                    return nil
                 }
 
-                let provider = NSItemProvider(object: image)
-                provider.suggestedName = "image.png"
-                if let tiff = image.tiffRepresentation,
-                   let bitmap = NSBitmapImageRep(data: tiff),
-                   let pngData = bitmap.representation(using: .png, properties: [:]) {
-                    provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
-                        completion(pngData, nil)
-                        return nil
-                    }
-                }
                 return provider
             }
-            return NSItemProvider()
+
+            guard let image = (item.rawContent as? NSImage) ?? item.preview else {
+                return NSItemProvider()
+            }
+            let provider = NSItemProvider()
+            provider.suggestedName = "image.png"
+
+            provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { completion in
+                encodeQueue.async {
+                    let result = resolvePNGDataAndTempURL(for: image, id: itemID)
+                    completion(result?.fileURL, false, nil)
+                }
+                return nil
+            }
+
+            provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+                encodeQueue.async {
+                    let result = resolvePNGDataAndTempURL(for: image, id: itemID)
+                    completion(result?.data, nil)
+                }
+                return nil
+            }
+
+            provider.registerDataRepresentation(forTypeIdentifier: UTType.tiff.identifier, visibility: .all) { completion in
+                encodeQueue.async {
+                    completion(image.tiffRepresentation, nil)
+                }
+                return nil
+            }
+
+            return provider
 
         case .url(let url):
             let provider = NSItemProvider(object: url as NSURL)
@@ -1719,7 +1444,43 @@ private enum ClipboardDragSupport {
         }
     }
 
-    private static func temporaryImageURL(for image: NSImage, id: UUID) -> URL? {
+    private static func readStoredBytes(for stored: ClipboardObserver.StoredClipboardImage) -> Data? {
+        if let fileURL = stored.fileURL, let diskData = try? Data(contentsOf: fileURL), !diskData.isEmpty {
+            return diskData
+        }
+        return stored.inlineData
+    }
+
+    private static func resolveStoredPNGDataAndTempURL(
+        for stored: ClipboardObserver.StoredClipboardImage,
+        id: UUID
+    ) -> (data: Data, fileURL: URL)? {
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("DynamicNotchClipboard", isDirectory: true)
+            .appendingPathComponent(id.uuidString, isDirectory: true)
+        let fileURL = tempDir.appendingPathComponent("image.png")
+
+        if FileManager.default.fileExists(atPath: fileURL.path),
+           let existingData = try? Data(contentsOf: fileURL) {
+            return (existingData, fileURL)
+        }
+
+        guard let sourceBytes = readStoredBytes(for: stored) else { return nil }
+        let pngData: Data? = (stored.utType == .png)
+            ? sourceBytes
+            : ClipboardObserver.encodePNGData(from: sourceBytes)
+        guard let pngData else { return nil }
+
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: nil)
+            try pngData.write(to: fileURL, options: .atomic)
+            return (pngData, fileURL)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func resolvePNGDataAndTempURL(for image: NSImage, id: UUID) -> (data: Data, fileURL: URL)? {
         let tempDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("DynamicNotchClipboard", isDirectory: true)
             .appendingPathComponent(id.uuidString, isDirectory: true)
@@ -1728,18 +1489,24 @@ private enum ClipboardDragSupport {
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: nil)
             let fileURL = tempDir.appendingPathComponent("image.png")
 
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                return fileURL
+            if FileManager.default.fileExists(atPath: fileURL.path),
+               let existingData = try? Data(contentsOf: fileURL) {
+                return (existingData, fileURL)
             }
 
-            guard let tiffData = image.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: tiffData),
-                  let pngData = bitmap.representation(using: .png, properties: [:]) else {
-                return nil
+            let pngData: Data?
+            if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                pngData = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+            } else if let tiffData = image.tiffRepresentation,
+                      let bitmap = NSBitmapImageRep(data: tiffData) {
+                pngData = bitmap.representation(using: .png, properties: [:])
+            } else {
+                pngData = nil
             }
 
+            guard let pngData else { return nil }
             try pngData.write(to: fileURL)
-            return fileURL
+            return (pngData, fileURL)
         } catch {
             return nil
         }

@@ -5,12 +5,60 @@
 // Now Playing progress bar and audio visualizer adapt to the current track.
 
 import AppKit
+import ObjectiveC
+
+private final class DominantAccentColorBox {
+    let color: NSColor?
+    init(_ color: NSColor?) {
+        self.color = color
+    }
+}
+
+private enum DominantAccentColorCache {
+    static let lock = NSLock()
+    nonisolated(unsafe) static var assocKey: UInt8 = 0
+}
+
+private final class AmbientGlowThumbnailBox {
+    let image: NSImage
+    init(_ image: NSImage) {
+        self.image = image
+    }
+}
+
+private enum AmbientGlowThumbnailCache {
+    static let lock = NSLock()
+    nonisolated(unsafe) static var assocKey: UInt8 = 0
+}
 
 extension NSImage {
 
     /// Computes a vibrant accent color from the receiver, ensuring minimum
     /// brightness and saturation so it remains visible against the black notch.
+    /// Results are cached per `NSImage` instance so repeated UI redraws are O(1).
     func dominantAccentColor() -> NSColor? {
+        DominantAccentColorCache.lock.lock()
+        let cachedBox = objc_getAssociatedObject(self, &DominantAccentColorCache.assocKey) as? DominantAccentColorBox
+        DominantAccentColorCache.lock.unlock()
+        if let cachedBox {
+            return cachedBox.color
+        }
+
+        let computed = computeDominantAccentColor()
+
+        DominantAccentColorCache.lock.lock()
+        objc_setAssociatedObject(
+            self,
+            &DominantAccentColorCache.assocKey,
+            DominantAccentColorBox(computed),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+        DominantAccentColorCache.lock.unlock()
+
+        return computed
+    }
+
+    private func computeDominantAccentColor() -> NSColor? {
         guard let cgImage = self.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
@@ -74,5 +122,68 @@ extension NSImage {
         let adjustedBri = max(bri, 0.85)
 
         return NSColor(hue: hue, saturation: adjustedSat, brightness: adjustedBri, alpha: 1.0)
+    }
+
+    /// Downscales album artwork to a lightweight <=48px thumbnail cached per `NSImage`
+    /// instance so ambient background blurs don't run GPU passes on full-resolution art.
+    func ambientGlowThumbnail() -> NSImage {
+        AmbientGlowThumbnailCache.lock.lock()
+        let cachedBox = objc_getAssociatedObject(self, &AmbientGlowThumbnailCache.assocKey) as? AmbientGlowThumbnailBox
+        AmbientGlowThumbnailCache.lock.unlock()
+        if let cachedBox {
+            return cachedBox.image
+        }
+
+        let thumbnail = computeAmbientGlowThumbnail() ?? self
+
+        AmbientGlowThumbnailCache.lock.lock()
+        objc_setAssociatedObject(
+            self,
+            &AmbientGlowThumbnailCache.assocKey,
+            AmbientGlowThumbnailBox(thumbnail),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+        AmbientGlowThumbnailCache.lock.unlock()
+
+        return thumbnail
+    }
+
+    private func computeAmbientGlowThumbnail() -> NSImage? {
+        guard let cgImage = self.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+        if srcW <= 48 && srcH <= 48 {
+            return self
+        }
+
+        let maxDim = 48.0
+        let scale = min(maxDim / Double(srcW), maxDim / Double(srcH))
+        let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: dstW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        guard let scaledCGImage = context.makeImage() else {
+            return nil
+        }
+        return NSImage(cgImage: scaledCGImage, size: NSSize(width: dstW, height: dstH))
     }
 }

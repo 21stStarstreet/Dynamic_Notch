@@ -6,6 +6,7 @@
 
 import AppKit
 
+@MainActor
 enum NotchDetector {
 
     /// Returns true if the given screen has a physical top safe-area cutout (notch).

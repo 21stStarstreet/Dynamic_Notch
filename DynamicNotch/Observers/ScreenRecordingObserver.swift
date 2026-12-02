@@ -14,7 +14,7 @@
 //    The moment countdown hits 0 and video frames start being captured,
 //    the recording process (`screencaptureui` / `screencapture`) opens a write handle
 //    to the target `.mov` / `.mp4` file.
-//    We inspect open file handles via `/usr/sbin/lsof -p <pid> -Fn`.
+//    We inspect open file handles in-process via `proc_pidinfo` / `proc_pidfdinfo`.
 //    If and only if an active `.mov` / `.mp4` file handle is open, recording is in progress.
 // 3. Accurate Start Date:
 //    The creation date of the newly created movie file gives the exact
@@ -31,23 +31,71 @@ import Darwin
 @_silgen_name("CGSIsScreenWatcherPresent")
 private func CGSIsScreenWatcherPresent() -> Bool
 
-final class ScreenRecordingObserver: ObservableObject {
+final class ScreenRecordingObserver: ObservableObject, ObserverLifecycleManaging {
 
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var recordingStartDate: Date? = nil
 
     private var isSimulating: Bool = false
+    private let checkQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.screenrecording", qos: .utility)
+    private var isCheckInFlight: Bool = false
     private var pollTimer: DispatchSourceTimer?
     private var currentPollInterval: TimeInterval = 0
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
 
-    init() {
-        startMonitoring()
+    init(autoStart: Bool = true) {
+        isLifecycleStarted = autoStart
+        if autoStart {
+            startMonitoring()
+        }
     }
 
     deinit {
+        tearDownMonitoring()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            startMonitoring()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        tearDownMonitoring()
+        if isRecording {
+            isRecording = false
+        }
+        recordingStartDate = nil
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            stopPollTimer()
+        } else if isLifecycleStarted {
+            if workspaceObservers.isEmpty {
+                startMonitoring()
+            } else {
+                schedulePollTimer(interval: isRecording ? 1.0 : 2.0)
+                checkRecordingState()
+            }
+        }
+    }
+
+    private func tearDownMonitoring() {
         pollTimer?.cancel()
         pollTimer = nil
+        currentPollInterval = 0
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -58,62 +106,64 @@ final class ScreenRecordingObserver: ObservableObject {
         schedulePollTimer(interval: 2.0)
 
         // Instant reaction via NSWorkspace notifications
-        let center = NSWorkspace.shared.notificationCenter
+        if workspaceObservers.isEmpty {
+            let center = NSWorkspace.shared.notificationCenter
 
-        let launchObs = center.addObserver(
-            forName: NSWorkspace.didLaunchApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier == "com.apple.screencaptureui" else { return }
-            self?.checkRecordingState()
-        }
-        workspaceObservers.append(launchObs)
+            let launchObs = center.addObserver(
+                forName: NSWorkspace.didLaunchApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == "com.apple.screencaptureui" else { return }
+                self?.checkRecordingState()
+            }
+            workspaceObservers.append(launchObs)
 
-        // When screencaptureui deactivates (countdown reaches 0 and recording begins!)
-        let deactObs = center.addObserver(
-            forName: NSWorkspace.didDeactivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier == "com.apple.screencaptureui" else { return }
-            self?.checkRecordingState()
-        }
-        workspaceObservers.append(deactObs)
+            // When screencaptureui deactivates (countdown reaches 0 and recording begins!)
+            let deactObs = center.addObserver(
+                forName: NSWorkspace.didDeactivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == "com.apple.screencaptureui" else { return }
+                self?.checkRecordingState()
+            }
+            workspaceObservers.append(deactObs)
 
-        // When screencaptureui terminates (recording is stopped and saved!)
-        let termObs = center.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier == "com.apple.screencaptureui" else { return }
-            self?.checkRecordingState()
-        }
-        workspaceObservers.append(termObs)
+            // When screencaptureui terminates (recording is stopped and saved!)
+            let termObs = center.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == "com.apple.screencaptureui" else { return }
+                self?.checkRecordingState()
+            }
+            workspaceObservers.append(termObs)
 
-        let sleepObs = center.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.stopPollTimer()
-        }
-        workspaceObservers.append(sleepObs)
+            let sleepObs = center.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.stopPollTimer()
+            }
+            workspaceObservers.append(sleepObs)
 
-        let wakeObs = center.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.schedulePollTimer(interval: self.isRecording ? 1.0 : 2.0)
-            self.checkRecordingState()
+            let wakeObs = center.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                self.schedulePollTimer(interval: self.isRecording ? 1.0 : 2.0)
+                self.checkRecordingState()
+            }
+            workspaceObservers.append(wakeObs)
         }
-        workspaceObservers.append(wakeObs)
 
         checkRecordingState()
     }
@@ -141,12 +191,16 @@ final class ScreenRecordingObserver: ObservableObject {
     }
 
     private func checkRecordingState() {
-        guard !isSimulating else { return }
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
+        guard !isSimulating, !isCheckInFlight else { return }
+        isCheckInFlight = true
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        checkQueue.async { [weak self] in
             let (active, startDate) = Self.detectActiveScreenRecording()
             DispatchQueue.main.async {
-                guard let self, !self.isSimulating else { return }
+                guard let self else { return }
+                self.isCheckInFlight = false
+                guard !self.isSimulating, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
                 if self.isRecording != active {
                     if active {
                         self.recordingStartDate = startDate ?? Date()
@@ -208,14 +262,14 @@ final class ScreenRecordingObserver: ObservableObject {
     private static func findCandidateRecordingPIDs() -> [(name: String, pid: pid_t)] {
         var candidates: [(String, pid_t)] = []
 
-        // 1. Check running applications with bundle identifiers
-        for app in NSWorkspace.shared.runningApplications {
-            if let bid = app.bundleIdentifier?.lowercased() {
-                if bid == "com.apple.screencaptureui" {
-                    candidates.append(("screencaptureui", app.processIdentifier))
-                } else if bid == "com.apple.quicktimeplayerx" {
-                    candidates.append(("QuickTimePlayerX", app.processIdentifier))
-                }
+        // 1. Check targeted running applications with bundle identifiers
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.screencaptureui") {
+            candidates.append(("screencaptureui", app.processIdentifier))
+        }
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.QuickTimePlayerX") {
+            let pid = app.processIdentifier
+            if !candidates.contains(where: { $0.1 == pid }) {
+                candidates.append(("QuickTimePlayerX", pid))
             }
         }
 
@@ -252,40 +306,41 @@ final class ScreenRecordingObserver: ObservableObject {
         return candidates
     }
 
-    /// Inspects open file descriptors of a process to verify active movie writing
+    /// Inspects open file descriptors of a process in-process via Darwin `proc_pidinfo`
     private static func checkOpenVideoFile(pid: pid_t) -> (isOpen: Bool, path: String?, startDate: Date?) {
-        let task = Process()
-        task.launchPath = "/usr/sbin/lsof"
-        task.arguments = ["-p", "\(pid)", "-Fn"]
+        let rawSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard rawSize > 0 else { return (false, nil, nil) }
 
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
+        let fdStride = MemoryLayout<proc_fdinfo>.stride
+        let capacity = (Int(rawSize) / fdStride) + 16
+        var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+        let allocSize = Int32(capacity * fdStride)
 
-        do {
-            try task.run()
-            task.waitUntilExit()
+        let actualSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fdInfos, allocSize)
+        guard actualSize > 0 else { return (false, nil, nil) }
 
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard let output = String(data: data, encoding: .utf8) else {
-                return (false, nil, nil)
-            }
+        let actualCount = Int(actualSize) / fdStride
+        let vnodeSize = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
 
-            for line in output.components(separatedBy: "\n") {
-                // Lines in -Fn format start with 'n', e.g. "n/Users/username/Desktop/Screen Recording.mov"
-                guard line.hasPrefix("n") else { continue }
-                let path = String(line.dropFirst())
-                let lower = path.lowercased()
-                if lower.contains(".mov") || lower.contains(".mp4") || lower.contains(".m4v") {
-                    if let attr = try? FileManager.default.attributesOfItem(atPath: path) {
-                        let creation = (attr[.creationDate] as? Date) ?? (attr[.modificationDate] as? Date) ?? Date()
-                        return (true, path, creation)
-                    }
-                    return (true, path, Date())
+        for i in 0..<actualCount {
+            guard fdInfos[i].proc_fdtype == PROX_FDTYPE_VNODE else { continue }
+            var vnodeInfo = vnode_fdinfowithpath()
+            let ret = proc_pidfdinfo(pid, fdInfos[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vnodeInfo, vnodeSize)
+            guard ret == vnodeSize else { continue }
+
+            let path = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                    String(cString: $0)
                 }
             }
-        } catch {
-            return (false, nil, nil)
+            let lower = path.lowercased()
+            if lower.contains(".mov") || lower.contains(".mp4") || lower.contains(".m4v") {
+                if let attr = try? FileManager.default.attributesOfItem(atPath: path) {
+                    let creation = (attr[.creationDate] as? Date) ?? (attr[.modificationDate] as? Date) ?? Date()
+                    return (true, path, creation)
+                }
+                return (true, path, Date())
+            }
         }
 
         return (false, nil, nil)
@@ -309,12 +364,16 @@ final class ScreenRecordingObserver: ObservableObject {
             let task1 = Process()
             task1.executableURL = pkillURL
             task1.arguments = ["-INT", "-x", "screencapture"]
+            task1.standardOutput = FileHandle.nullDevice
+            task1.standardError = FileHandle.nullDevice
             try? task1.run()
 
             // Terminate screencaptureui recording daemon (saves and finalizes the recording)
             let task2 = Process()
             task2.executableURL = pkillURL
             task2.arguments = ["-INT", "-x", "screencaptureui"]
+            task2.standardOutput = FileHandle.nullDevice
+            task2.standardError = FileHandle.nullDevice
             try? task2.run()
         }
     }

@@ -34,20 +34,29 @@ final class ClockTimerMonitor: ClockTimerMonitoring {
     private var currentPausedState = false
     private var lastPublishedSnapshot: ClockTimerSnapshot?
 
+    private static let queueSpecificKey = DispatchSpecificKey<UInt8>()
+    private static let maxLogBufferBytes = 65_536
+    private static let logRestartBackoffSeconds: [TimeInterval] = [2, 5, 15, 30]
+
     private var logProcess: Process?
     private var logPipe: Pipe?
     private var logBuffer = Data()
     private var logRestartWorkItem: DispatchWorkItem?
     private var completionClearWorkItem: DispatchWorkItem?
+    private var preferencesReloadWorkItem: DispatchWorkItem?
+    private var fileReattachWorkItem: DispatchWorkItem?
+    private var idleShutdownWorkItem: DispatchWorkItem?
 
-    private var fileDescriptor: CInt = -1
+    private var isMonitoringActive = false
     private var fileMonitor: DispatchSourceFileSystemObject?
-    private var preferencesPollingTimer: DispatchSourceTimer?
-    private var currentPreferencesPollInterval: TimeInterval = 0
+    private var activePreferencesPollTimer: DispatchSourceTimer?
     private var darwinObserverTokens: [CFNotificationName] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var accessibilityTicker: DispatchSourceTimer?
     private var didWarnAboutAccessibility = false
     private var regexCache: [String: NSRegularExpression] = [:]
+    private var logRestartAttempts = 0
+    private var logStartTimestamp: Date = .distantPast
 
     #if canImport(ApplicationServices)
     private var menuBarTimerItem: AXUIElement?
@@ -64,7 +73,7 @@ final class ClockTimerMonitor: ClockTimerMonitoring {
         dateProvider: @escaping () -> Date = Date.init,
         queue: DispatchQueue = DispatchQueue(
             label: "com.dynamicnotch.clock-timer-monitor",
-            qos: .userInitiated
+            qos: .utility
         )
     ) {
         self.metadataDomain = metadataDomain
@@ -72,43 +81,47 @@ final class ClockTimerMonitor: ClockTimerMonitoring {
         self.fallbackPollInterval = fallbackPollInterval
         self.dateProvider = dateProvider
         self.queue = queue
+        self.queue.setSpecific(key: Self.queueSpecificKey, value: 1)
     }
 
     deinit {
-        stopMonitoring()
+        if DispatchQueue.getSpecific(key: Self.queueSpecificKey) != nil {
+            teardown(clearSnapshot: false)
+        } else {
+            queue.sync {
+                teardown(clearSnapshot: false)
+            }
+        }
     }
 
     func startMonitoring() {
         queue.async { [weak self] in
-            guard let self, !self.isMonitoring else { return }
+            guard let self, !self.isMonitoringActive else { return }
 
+            self.isMonitoringActive = true
+            self.logRestartAttempts = 0
+
+            self.startDarwinNotifications()
+            self.attachFileMonitorIfPossible()
+            self.startWorkspaceObservers()
             self.reloadPreferencesTimer()
-            self.startPreferencesMonitor()
-            self.startPeriodicPreferencesPoll()
-
-            let logStarted = self.startLogStream()
-
-            #if canImport(ApplicationServices)
-            let hasAccessibility = AXIsProcessTrusted()
-            #else
-            let hasAccessibility = false
-            #endif
-
-            if !logStarted {
-                if hasAccessibility {
-                    self.startAccessibilityFallbackIfPossible()
-                } else {
-                    self.postAccessibilityWarningIfNeeded()
-                }
-            } else if !hasAccessibility {
-                self.postAccessibilityWarningIfNeeded()
-            }
+            self.syncActiveMonitoringMode()
         }
     }
 
     func stopMonitoring() {
         queue.async { [weak self] in
             self?.teardown(clearSnapshot: false)
+        }
+    }
+
+    func stopMonitoringSynchronously() {
+        if DispatchQueue.getSpecific(key: Self.queueSpecificKey) != nil {
+            teardown(clearSnapshot: false)
+        } else {
+            queue.sync {
+                teardown(clearSnapshot: false)
+            }
         }
     }
 }
@@ -149,32 +162,33 @@ private extension ClockTimerMonitor {
     #endif
 
     var isMonitoring: Bool {
-        logProcess != nil || fileMonitor != nil || accessibilityTicker != nil || preferencesPollingTimer != nil
+        isMonitoringActive
+    }
+
+    var hasActiveTimer: Bool {
+        (preferencesTimer?.state.isActive == true) || (trackedTimerID != nil)
     }
 
     func teardown(clearSnapshot: Bool) {
+        isMonitoringActive = false
+
+        preferencesReloadWorkItem?.cancel()
+        preferencesReloadWorkItem = nil
+        fileReattachWorkItem?.cancel()
+        fileReattachWorkItem = nil
+        idleShutdownWorkItem?.cancel()
+        idleShutdownWorkItem = nil
         logRestartWorkItem?.cancel()
         logRestartWorkItem = nil
         completionClearWorkItem?.cancel()
         completionClearWorkItem = nil
 
         stopLogStream()
-        stopPeriodicPreferencesPoll()
-
-        accessibilityTicker?.setEventHandler {}
-        accessibilityTicker?.cancel()
-        accessibilityTicker = nil
-
-        fileMonitor?.setEventHandler {}
-        fileMonitor?.cancel()
-        fileMonitor = nil
-
+        stopActivePreferencesPoll()
+        stopAccessibilityFallback()
+        stopFileMonitor()
         stopDarwinNotifications()
-
-        if fileDescriptor != -1 {
-            close(fileDescriptor)
-            fileDescriptor = -1
-        }
+        stopWorkspaceObservers()
 
         #if canImport(ApplicationServices)
         menuBarTimerItem = nil
@@ -188,15 +202,14 @@ private extension ClockTimerMonitor {
         totalDurationHint = nil
         currentRemaining = nil
         currentPausedState = false
+        logRestartAttempts = 0
 
         if clearSnapshot {
             publish(snapshot: nil)
         }
     }
 
-    func startPreferencesMonitor() {
-        startDarwinNotifications()
-
+    func attachFileMonitorIfPossible() {
         guard fileMonitor == nil else { return }
 
         let descriptor = open(metadataFilePath, O_EVTONLY)
@@ -205,20 +218,165 @@ private extension ClockTimerMonitor {
             return
         }
 
-        fileDescriptor = descriptor
-
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor,
-            eventMask: [.write, .extend, .rename, .attrib],
+            eventMask: [.write, .extend, .rename, .delete, .revoke, .attrib],
             queue: queue
         )
 
         source.setEventHandler { [weak self] in
-            self?.reloadPreferencesTimer()
+            guard let self else { return }
+            let flags = source.data
+            if !flags.intersection([.delete, .rename, .revoke]).isEmpty {
+                self.handleFileMonitorInvalidated()
+            }
+            self.scheduleDebouncedPreferencesReload()
+        }
+
+        source.setCancelHandler {
+            close(descriptor)
         }
 
         source.resume()
         fileMonitor = source
+    }
+
+    func stopFileMonitor() {
+        guard let monitor = fileMonitor else { return }
+        fileMonitor = nil
+        monitor.setEventHandler {}
+        monitor.cancel()
+    }
+
+    func handleFileMonitorInvalidated() {
+        stopFileMonitor()
+        fileReattachWorkItem?.cancel()
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.fileReattachWorkItem = nil
+            guard self.isMonitoringActive else { return }
+            self.attachFileMonitorIfPossible()
+            self.reloadPreferencesTimer()
+        }
+        fileReattachWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + 0.15, execute: workItem)
+    }
+
+    func scheduleDebouncedPreferencesReload(delay: TimeInterval = 0.12) {
+        preferencesReloadWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.preferencesReloadWorkItem = nil
+            guard self.isMonitoringActive else { return }
+            self.reloadPreferencesTimer()
+        }
+        preferencesReloadWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    func startWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+
+        let launchObs = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == "com.apple.clock" else { return }
+            self?.queue.async { [weak self] in
+                guard let self, self.isMonitoringActive else { return }
+                self.logRestartAttempts = 0
+                self.reloadPreferencesTimer()
+                self.syncActiveMonitoringMode()
+            }
+        }
+
+        let terminateObs = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == "com.apple.clock" else { return }
+            self?.queue.async { [weak self] in
+                guard let self, self.isMonitoringActive else { return }
+                self.reloadPreferencesTimer()
+                self.syncActiveMonitoringMode()
+            }
+        }
+
+        workspaceObservers.append(contentsOf: [launchObs, terminateObs])
+    }
+
+    func stopWorkspaceObservers() {
+        guard !workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    func isClockAppRunning() -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.clock").isEmpty
+    }
+
+    func syncActiveMonitoringMode() {
+        guard isMonitoringActive else { return }
+
+        let shouldBeActive = hasActiveTimer || isClockAppRunning()
+        if shouldBeActive {
+            idleShutdownWorkItem?.cancel()
+            idleShutdownWorkItem = nil
+
+            if logProcess == nil && logRestartWorkItem == nil && logRestartAttempts < Self.logRestartBackoffSeconds.count {
+                let started = startLogStream()
+                if started {
+                    stopAccessibilityFallback()
+                    stopActivePreferencesPoll()
+                } else {
+                    #if canImport(ApplicationServices)
+                    if AXIsProcessTrusted() {
+                        startAccessibilityFallbackIfPossible()
+                    } else {
+                        postAccessibilityWarningIfNeeded()
+                    }
+                    #endif
+                    if hasActiveTimer {
+                        startActivePreferencesPollIfNeeded()
+                    }
+                }
+            } else if logProcess == nil {
+                if hasActiveTimer {
+                    startActivePreferencesPollIfNeeded()
+                }
+                #if canImport(ApplicationServices)
+                if accessibilityTicker == nil && AXIsProcessTrusted() {
+                    startAccessibilityFallbackIfPossible()
+                }
+                #endif
+            }
+        } else {
+            logRestartWorkItem?.cancel()
+            logRestartWorkItem = nil
+            stopActivePreferencesPoll()
+            stopAccessibilityFallback()
+
+            if logProcess != nil && idleShutdownWorkItem == nil {
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.idleShutdownWorkItem = nil
+                    guard self.isMonitoringActive, !(self.hasActiveTimer || self.isClockAppRunning()) else { return }
+                    self.stopLogStream()
+                    self.logRestartAttempts = 0
+                }
+                idleShutdownWorkItem = item
+                queue.asyncAfter(deadline: .now() + 5.0, execute: item)
+            }
+        }
     }
 
     func startDarwinNotifications() {
@@ -245,7 +403,7 @@ private extension ClockTimerMonitor {
                     guard let observer = observer else { return }
                     let instance = Unmanaged<ClockTimerMonitor>.fromOpaque(observer).takeUnretainedValue()
                     instance.queue.async { [weak instance] in
-                        instance?.reloadPreferencesTimer()
+                        instance?.scheduleDebouncedPreferencesReload()
                     }
                 },
                 cfName.rawValue,
@@ -265,37 +423,23 @@ private extension ClockTimerMonitor {
         darwinObserverTokens.removeAll()
     }
 
-    func startPeriodicPreferencesPoll() {
-        updatePreferencesPollCadence(forceImmediateReschedule: preferencesPollingTimer == nil)
-    }
-
-    func updatePreferencesPollCadence(forceImmediateReschedule: Bool = false) {
-        let isActive = (preferencesTimer?.state.isActive == true) || (trackedTimerID != nil)
-        let targetInterval: TimeInterval = isActive ? 1.0 : 5.0
-
-        guard forceImmediateReschedule || preferencesPollingTimer == nil || abs(currentPreferencesPollInterval - targetInterval) > 0.1 else {
-            return
-        }
-
-        stopPeriodicPreferencesPoll()
-        currentPreferencesPollInterval = targetInterval
+    func startActivePreferencesPollIfNeeded() {
+        guard activePreferencesPollTimer == nil else { return }
+        guard hasActiveTimer && logProcess == nil else { return }
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        let intervalMs = Int(targetInterval * 1000)
-        let leewayMs = isActive ? 150 : 750
-        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(400))
         timer.setEventHandler { [weak self] in
             self?.reloadPreferencesTimer()
         }
         timer.resume()
-        preferencesPollingTimer = timer
+        activePreferencesPollTimer = timer
     }
 
-    func stopPeriodicPreferencesPoll() {
-        preferencesPollingTimer?.setEventHandler {}
-        preferencesPollingTimer?.cancel()
-        preferencesPollingTimer = nil
-        currentPreferencesPollInterval = 0
+    func stopActivePreferencesPoll() {
+        activePreferencesPollTimer?.setEventHandler {}
+        activePreferencesPollTimer?.cancel()
+        activePreferencesPollTimer = nil
     }
 
     @discardableResult
@@ -315,14 +459,18 @@ private extension ClockTimerMonitor {
             "--level",
             "debug"
         ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
 
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
-        process.standardError = Pipe()
 
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
 
             self?.queue.async { [weak self] in
                 self?.consumeLogData(data)
@@ -339,7 +487,10 @@ private extension ClockTimerMonitor {
             try process.run()
             logPipe = outputPipe
             logProcess = process
+            logStartTimestamp = dateProvider()
             logBuffer.removeAll(keepingCapacity: false)
+            stopAccessibilityFallback()
+            stopActivePreferencesPoll()
             logger.debug("Started Clock log stream with pid \(process.processIdentifier, privacy: .public)")
             return true
         } catch {
@@ -351,6 +502,9 @@ private extension ClockTimerMonitor {
     }
 
     func stopLogStream() {
+        logRestartWorkItem?.cancel()
+        logRestartWorkItem = nil
+
         logPipe?.fileHandleForReading.readabilityHandler = nil
         logPipe?.fileHandleForReading.closeFile()
         logPipe = nil
@@ -359,7 +513,6 @@ private extension ClockTimerMonitor {
             logProcess.terminationHandler = nil
             if logProcess.isRunning {
                 logProcess.terminate()
-                logProcess.waitUntilExit()
             }
         }
 
@@ -374,37 +527,69 @@ private extension ClockTimerMonitor {
         logProcess = nil
         logBuffer.removeAll(keepingCapacity: false)
 
+        if dateProvider().timeIntervalSince(logStartTimestamp) > 30.0 {
+            logRestartAttempts = 0
+        }
+
+        guard isMonitoringActive, (hasActiveTimer || isClockAppRunning()) else {
+            return
+        }
+
         startAccessibilityFallbackIfPossible()
-        scheduleLogRestart()
+        if hasActiveTimer {
+            startActivePreferencesPollIfNeeded()
+        }
+        if logRestartAttempts < Self.logRestartBackoffSeconds.count {
+            scheduleLogRestart()
+        }
     }
 
     func scheduleLogRestart() {
         logRestartWorkItem?.cancel()
+        guard logRestartAttempts < Self.logRestartBackoffSeconds.count else {
+            logRestartWorkItem = nil
+            return
+        }
+
+        let delay = Self.logRestartBackoffSeconds[logRestartAttempts]
+        logRestartAttempts += 1
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.logRestartWorkItem = nil
+            guard self.isMonitoringActive, (self.hasActiveTimer || self.isClockAppRunning()) else { return }
 
             let logStarted = self.startLogStream()
             if !logStarted {
                 self.startAccessibilityFallbackIfPossible()
+                if self.hasActiveTimer {
+                    self.startActivePreferencesPollIfNeeded()
+                }
             }
         }
 
         logRestartWorkItem = workItem
-        queue.asyncAfter(deadline: .now() + 2, execute: workItem)
+        queue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     func consumeLogData(_ data: Data) {
         logBuffer.append(data)
+        if logBuffer.count > Self.maxLogBufferBytes {
+            let overflow = logBuffer.count - Self.maxLogBufferBytes
+            logBuffer.removeFirst(overflow)
+        }
 
-        while let newlineIndex = logBuffer.firstIndex(of: 0x0A) {
-            let line = Data(logBuffer[..<newlineIndex])
-            let removalIndex = logBuffer.index(after: newlineIndex)
-            logBuffer.removeSubrange(..<removalIndex)
+        var cursor = logBuffer.startIndex
+        while let newlineIndex = logBuffer[cursor...].firstIndex(of: 0x0A) {
+            let line = Data(logBuffer[cursor..<newlineIndex])
+            cursor = logBuffer.index(after: newlineIndex)
 
             guard !line.isEmpty else { continue }
             processLogLine(line)
+        }
+
+        if cursor > logBuffer.startIndex {
+            logBuffer.removeSubrange(..<cursor)
         }
     }
 
@@ -801,7 +986,7 @@ private extension ClockTimerMonitor {
         }
         currentPausedState = preferencesTimer?.state == .paused
         cancelCompletionClear()
-        updatePreferencesPollCadence()
+        syncActiveMonitoringMode()
     }
 
     func clearTrackedTimer() {
@@ -813,19 +998,23 @@ private extension ClockTimerMonitor {
         currentRemaining = nil
         currentPausedState = false
         publish(snapshot: nil)
-        updatePreferencesPollCadence()
+        syncActiveMonitoringMode()
     }
 
     func reloadPreferencesTimer() {
+        if isMonitoringActive && fileMonitor == nil {
+            attachFileMonitorIfPossible()
+        }
+
         let previousTimer = preferencesTimer
         preferencesTimer = loadPreferencesTimer()
-        updatePreferencesPollCadence()
 
         guard let preferencesTimer else {
             totalDurationHint = nil
             if trackedTimerID == nil {
                 publish(snapshot: nil)
             }
+            syncActiveMonitoringMode()
             return
         }
 
@@ -881,6 +1070,8 @@ private extension ClockTimerMonitor {
         case .unknown:
             break
         }
+
+        syncActiveMonitoringMode()
     }
 
     func loadPreferencesTimer() -> PreferencesTimer? {
@@ -1010,7 +1201,8 @@ private extension ClockTimerMonitor {
         guard accessibilityTicker == nil else { return }
 
         let ticker = DispatchSource.makeTimerSource(queue: queue)
-        ticker.schedule(deadline: .now(), repeating: fallbackPollInterval)
+        let intervalMs = max(100, Int(fallbackPollInterval * 1000))
+        ticker.schedule(deadline: .now(), repeating: .milliseconds(intervalMs), leeway: .milliseconds(250))
         ticker.setEventHandler { [weak self] in
             self?.pollAccessibilityTimer()
         }
@@ -1032,6 +1224,11 @@ private extension ClockTimerMonitor {
 
     #if canImport(ApplicationServices)
     func pollAccessibilityTimer() {
+        if !hasActiveTimer && !isClockAppRunning() {
+            stopAccessibilityFallback()
+            return
+        }
+
         if logProcess != nil, trackedTimerID != nil, currentRemaining != nil {
             return
         }

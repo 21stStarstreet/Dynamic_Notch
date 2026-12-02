@@ -34,7 +34,7 @@ enum NetworkEvent: Equatable {
     case internetRestored
 }
 
-final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelegate, CWEventDelegate {
+final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelegate, CWEventDelegate, ObserverLifecycleManaging {
 
     @Published private(set) var hasInternetConnection: Bool          = true
     @Published private(set) var isConnectedToWifi:     Bool          = false
@@ -44,7 +44,7 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
     @Published private(set) var vpnTunnelName:         String        = ""
     @Published private(set) var event:                 NetworkEvent? = nil
 
-    private let monitor = NWPathMonitor()
+    private var monitor: NWPathMonitor?
     private let queue   = DispatchQueue(
         label: "com.nutreon.dynamicnotch.network",
         qos:   .utility
@@ -53,25 +53,96 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
     private let locationManager = CLLocationManager()
     private var locationPulseStopWorkItem: DispatchWorkItem? = nil
     private var ssidRetryWorkItem: DispatchWorkItem? = nil
+    private var pendingSSIDRefreshWorkItem: DispatchWorkItem? = nil
+    private var noInternetDebounceWorkItem: DispatchWorkItem? = nil
+    private var pendingEmitEvent: Bool = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var defaultCenterObservers: [NSObjectProtocol] = []
 
     private var hasSeededInitialState: Bool = false
     private var wasInternetConnected:  Bool = true
+    private var isLifecycleStarted:    Bool = true
+    private var isLifecyclePaused:     Bool = false
 
-    override init() {
+    private static let subprocessFallbackLock = NSLock()
+    private static var lastSubprocessQueryDate: Date = .distantPast
+    private static var lastSubprocessCachedSSID: String? = nil
+    private static let subprocessCooldown: TimeInterval = 15.0
+
+    init(autoStart: Bool = true) {
         super.init()
-        setupLocationAuthorization()
+        isLifecycleStarted = autoStart
+        guard autoStart else { return }
+        setupLocationAuthorization(allowPrompt: true)
         setupCoreWLANMonitoring()
         setupLifecycleObservers()
         startMonitoring()
     }
 
     deinit {
-        monitor.cancel()
-        locationPulseStopWorkItem?.cancel()
-        ssidRetryWorkItem?.cancel()
-        CWWiFiClient.shared().delegate = nil
+        stopAllMonitoring()
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            hasSeededInitialState = false
+            setupLocationAuthorization(allowPrompt: !NotchOnboardingManager.shared.isOnboardingActive)
+            setupCoreWLANMonitoring()
+            setupLifecycleObservers()
+            startMonitoring()
+        }
+    }
+
+    @MainActor
+    func requestLocationAuthorizationIfNeeded() {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
+        guard !NotchOnboardingManager.shared.isOnboardingActive else { return }
+        if locationManager.authorizationStatus == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        stopAllMonitoring()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            locationPulseStopWorkItem?.cancel()
+            locationPulseStopWorkItem = nil
+            ssidRetryWorkItem?.cancel()
+            ssidRetryWorkItem = nil
+            pendingSSIDRefreshWorkItem?.cancel()
+            pendingSSIDRefreshWorkItem = nil
+            noInternetDebounceWorkItem?.cancel()
+            noInternetDebounceWorkItem = nil
+            locationManager.stopUpdatingLocation()
+            stopCoreWLANMonitoring()
+        } else if isLifecycleStarted {
+            setupCoreWLANMonitoring()
+            setupLifecycleObservers()
+            if monitor == nil {
+                hasSeededInitialState = false
+                startMonitoring()
+            } else {
+                reconcileMonitorPath()
+                refreshSSIDIfNeeded(emitEventIfChanged: false)
+            }
+        }
+    }
+
+    private func stopCoreWLANMonitoring() {
+        let client = CWWiFiClient.shared()
+        client.delegate = nil
         let eventTypes: [CWEventType] = [
             .ssidDidChange,
             .bssidDidChange,
@@ -80,14 +151,31 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
             .modeDidChange
         ]
         for eventType in eventTypes {
-            try? CWWiFiClient.shared().stopMonitoringEvent(with: eventType)
+            try? client.stopMonitoringEvent(with: eventType)
         }
+    }
+
+    private func stopAllMonitoring() {
+        monitor?.cancel()
+        monitor = nil
+        locationPulseStopWorkItem?.cancel()
+        locationPulseStopWorkItem = nil
+        ssidRetryWorkItem?.cancel()
+        ssidRetryWorkItem = nil
+        pendingSSIDRefreshWorkItem?.cancel()
+        pendingSSIDRefreshWorkItem = nil
+        noInternetDebounceWorkItem?.cancel()
+        noInternetDebounceWorkItem = nil
+        locationManager.stopUpdatingLocation()
+        stopCoreWLANMonitoring()
         for token in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
+        workspaceObservers.removeAll()
         for token in defaultCenterObservers {
             NotificationCenter.default.removeObserver(token)
         }
+        defaultCenterObservers.removeAll()
     }
 
     // MARK: - CoreLocation Lifecycle & TCC Activation
@@ -96,14 +184,15 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
         status == .authorizedAlways || status == .authorized || status.rawValue == 3 || status.rawValue == 4
     }
 
-    private func setupLocationAuthorization() {
+    private func setupLocationAuthorization(allowPrompt: Bool = true) {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
 
         let status = locationManager.authorizationStatus
         if status == .notDetermined {
-            locationManager.requestWhenInUseAuthorization()
-            locationManager.requestAlwaysAuthorization()
+            if allowPrompt {
+                locationManager.requestWhenInUseAuthorization()
+            }
         } else if isLocationAuthorized(status) {
             wakeLocationSessionForCoreWLAN()
         }
@@ -152,7 +241,9 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         stopLocationPulse()
-        refreshSSIDIfNeeded()
+        if isLocationAuthorized(manager.authorizationStatus) {
+            refreshSSIDIfNeeded()
+        }
     }
 
     // MARK: - CoreWLAN CWEventDelegate & Lifecycle Monitoring
@@ -173,12 +264,14 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     private func setupLifecycleObservers() {
+        guard workspaceObservers.isEmpty && defaultCenterObservers.isEmpty else { return }
         let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshSSIDIfNeeded(emitEventIfChanged: false)
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+            self.refreshSSIDIfNeeded(emitEventIfChanged: false)
         }
         workspaceObservers.append(wakeToken)
 
@@ -187,25 +280,36 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshSSIDIfNeeded(emitEventIfChanged: false)
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+            self.refreshSSIDIfNeeded(emitEventIfChanged: false)
         }
         defaultCenterObservers.append(activeToken)
     }
 
     func ssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         refreshSSIDIfNeeded(emitEventIfChanged: true)
     }
 
     func bssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         refreshSSIDIfNeeded(emitEventIfChanged: true)
     }
 
     func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         refreshSSIDIfNeeded(emitEventIfChanged: true)
+        Task { @MainActor in
+            HotspotManager.shared.refreshHotspotState()
+        }
     }
 
     func powerStateDidChangeForWiFiInterface(withName interfaceName: String) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
         refreshSSIDIfNeeded(emitEventIfChanged: true)
+        Task { @MainActor in
+            HotspotManager.shared.refreshHotspotState()
+        }
     }
 
     // MARK: - SSID Multi-Source Resolution
@@ -240,24 +344,21 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
         Self.queryActiveWiFiInterfaceName()
     }
 
-    func resolveCurrentSSID() -> String {
-        Self.queryCurrentSSID()
+    func resolveCurrentSSID(allowSubprocessFallback: Bool = true, forceSubprocess: Bool = false) -> String {
+        Self.queryCurrentSSID(allowSubprocessFallback: allowSubprocessFallback, forceSubprocess: forceSubprocess)
     }
 
-    static func queryCurrentSSID() -> String {
+    static func queryCurrentSSID(allowSubprocessFallback: Bool = true, forceSubprocess: Bool = false) -> String {
         let ifaceName = queryActiveWiFiInterfaceName()
         let sharedClient = CWWiFiClient.shared()
-        let freshClient = CWWiFiClient()
 
-        // Collect unique candidate CWInterface instances
+        // Collect unique candidate CWInterface instances without opening fresh XPC connections
         var candidateInterfaces: [CWInterface] = []
         var seenPointers = Set<ObjectIdentifier>()
         let rawInterfaces: [CWInterface?] = [
             sharedClient.interface(),
-            sharedClient.interface(withName: ifaceName),
-            freshClient.interface(),
-            freshClient.interface(withName: ifaceName)
-        ] + (sharedClient.interfaces() ?? []) + (freshClient.interfaces() ?? [])
+            sharedClient.interface(withName: ifaceName)
+        ] + (sharedClient.interfaces() ?? [])
 
         for iface in rawInterfaces.compactMap({ $0 }) {
             let oid = ObjectIdentifier(iface)
@@ -267,7 +368,7 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
             }
         }
 
-        // Source 1: CoreWLAN Direct API (shared, fresh, and named interface queries)
+        // Source 1: CoreWLAN Direct API
         for iface in candidateInterfaces {
             if let valid = cleanedSSID(iface.ssid()) {
                 return valid
@@ -311,17 +412,36 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
             return storeSSID
         }
 
-        // Source 4: ipconfig getsummary <interface>
-        if let ipconfigSSID = fetchIpconfigSummarySSID(interface: ifaceName) {
-            return ipconfigSSID
+        guard allowSubprocessFallback else {
+            return ""
         }
 
-        // Source 5: networksetup -getairportnetwork <interface>
-        if let airportSSID = fetchAirportNetworkSSID(interface: ifaceName) {
-            return airportSSID
+        // Do not fork subprocesses if Wi-Fi radio is powered off or unassociated
+        if let primaryIface = sharedClient.interface(withName: ifaceName) ?? sharedClient.interface() {
+            if !primaryIface.powerOn() || (primaryIface.wlanChannel() == nil && primaryIface.rssiValue() == 0) {
+                return ""
+            }
         }
 
-        return ""
+        let now = Date()
+        subprocessFallbackLock.lock()
+        let withinCooldown = !forceSubprocess && now.timeIntervalSince(lastSubprocessQueryDate) < subprocessCooldown
+        let cachedSubprocessSSID = lastSubprocessCachedSSID
+        subprocessFallbackLock.unlock()
+        if withinCooldown {
+            return cachedSubprocessSSID ?? ""
+        }
+
+        // Source 4 & 5: ipconfig getsummary / networksetup (throttled via cooldown)
+        let resolvedFromSubprocess = fetchIpconfigSummarySSID(interface: ifaceName)
+            ?? fetchAirportNetworkSSID(interface: ifaceName)
+
+        subprocessFallbackLock.lock()
+        lastSubprocessQueryDate = Date()
+        lastSubprocessCachedSSID = resolvedFromSubprocess
+        subprocessFallbackLock.unlock()
+
+        return resolvedFromSubprocess ?? ""
     }
 
     private static func fetchSCDynamicStoreSSID(interface: String) -> String? {
@@ -401,24 +521,39 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
     func refreshSSIDIfNeeded(emitEventIfChanged: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
-            let resolved = self.resolveCurrentSSID()
-            DispatchQueue.main.async { [weak self] in
+            self.pendingEmitEvent = self.pendingEmitEvent || emitEventIfChanged
+            self.pendingSSIDRefreshWorkItem?.cancel()
+
+            let workItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                if !resolved.isEmpty {
-                    let changed = (self.wifiSSID != resolved)
-                    if changed {
-                        self.wifiSSID = resolved
-                        Task { @MainActor in
-                            HotspotManager.shared.refreshHotspotState()
+                let shouldEmit = self.pendingEmitEvent
+                self.pendingEmitEvent = false
+                self.pendingSSIDRefreshWorkItem = nil
+
+                let resolved = self.resolveCurrentSSID(
+                    allowSubprocessFallback: true,
+                    forceSubprocess: shouldEmit
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if !resolved.isEmpty {
+                        let changed = (self.wifiSSID != resolved)
+                        if changed {
+                            self.wifiSSID = resolved
+                            Task { @MainActor in
+                                HotspotManager.shared.refreshHotspotState()
+                            }
+                            if shouldEmit && self.isConnectedToWifi {
+                                self.event = .wifiConnected(resolved)
+                            }
                         }
-                        if emitEventIfChanged && self.isConnectedToWifi {
-                            self.event = .wifiConnected(resolved)
-                        }
+                    } else if self.isConnectedToWifi && self.wifiSSID.isEmpty {
+                        self.scheduleSSIDResolutionRetries()
                     }
-                } else if self.isConnectedToWifi && self.wifiSSID.isEmpty {
-                    self.scheduleSSIDResolutionRetries()
                 }
             }
+            self.pendingSSIDRefreshWorkItem = workItem
+            self.queue.asyncAfter(deadline: .now() + 0.15, execute: workItem)
         }
     }
 
@@ -432,7 +567,11 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let resolved = self.resolveCurrentSSID()
+            let allowSubprocess = (attemptIndex == 0 || attemptIndex == 3)
+            let resolved = self.resolveCurrentSSID(
+                allowSubprocessFallback: allowSubprocess,
+                forceSubprocess: allowSubprocess
+            )
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isConnectedToWifi else { return }
                 if !resolved.isEmpty {
@@ -454,108 +593,156 @@ final class NetworkObserver: NSObject, ObservableObject, CLLocationManagerDelega
 
     // MARK: - Monitoring
 
-    private func startMonitoring() {
-        monitor.pathUpdateHandler = { [weak self] path in
+    private func reconcileMonitorPath() {
+        guard let existingMonitor = monitor else { return }
+        queue.async { [weak self] in
             guard let self else { return }
+            self.handlePathUpdate(existingMonitor.currentPath)
+        }
+    }
 
-            let internetNow = (path.status == .satisfied)
-            let wifiNow = path.usesInterfaceType(.wifi) && internetNow
-            let ssid    = wifiNow ? self.resolveCurrentSSID() : ""
+    private func scheduleDebouncedNoInternet() {
+        noInternetDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.isLifecycleStarted,
+                  !self.isLifecyclePaused,
+                  !self.hasInternetConnection else { return }
+            self.event = .noInternet
+        }
+        noInternetDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
 
-            // Multi-source VPN detection: NWPath interface check + kernel getifaddrs interface query
-            let pathVPN = (path.usesInterfaceType(.other) && internetNow)
-            let (kernelVPN, resolvedName) = self.resolveActiveKernelVPN()
-            let vpnNow = pathVPN || kernelVPN
+    private func startMonitoring() {
+        guard monitor == nil else { return }
+        let newMonitor = NWPathMonitor()
+        newMonitor.pathUpdateHandler = { [weak self] path in
+            self?.handlePathUpdate(path)
+        }
+        newMonitor.start(queue: queue)
+        monitor = newMonitor
+    }
 
-            DispatchQueue.main.async {
-                if !self.hasSeededInitialState {
-                    self.hasSeededInitialState = true
-                    self.hasInternetConnection = internetNow
-                    self.wasInternetConnected  = internetNow
-                    self.isConnectedToWifi     = wifiNow
-                    self.wifiSSID              = ssid
-                    self.isVPNActive           = vpnNow
-                    if vpnNow {
-                        self.vpnConnectedDate = Date()
-                        self.vpnTunnelName    = resolvedName
-                    }
-                    if wifiNow && ssid.isEmpty {
+    private func handlePathUpdate(_ path: NWPath) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
+
+        let internetNow = (path.status == .satisfied)
+        let wifiNow = path.usesInterfaceType(.wifi) && internetNow
+        let ssid    = wifiNow ? resolveCurrentSSID(allowSubprocessFallback: true, forceSubprocess: false) : ""
+
+        // Multi-source VPN detection: NWPath interface check + kernel getifaddrs interface query
+        let pathVPN = (path.usesInterfaceType(.other) && internetNow)
+        let (kernelVPN, resolvedName) = resolveActiveKernelVPN()
+        let vpnNow = pathVPN || kernelVPN
+
+        DispatchQueue.main.async {
+            if internetNow {
+                self.noInternetDebounceWorkItem?.cancel()
+                self.noInternetDebounceWorkItem = nil
+            }
+
+            if !self.hasSeededInitialState {
+                self.hasSeededInitialState = true
+                self.hasInternetConnection = internetNow
+                self.wasInternetConnected  = internetNow
+                self.isConnectedToWifi     = wifiNow
+                self.wifiSSID              = ssid
+                self.isVPNActive           = vpnNow
+                if vpnNow {
+                    self.vpnConnectedDate = Date()
+                    self.vpnTunnelName    = resolvedName
+                }
+                if wifiNow && ssid.isEmpty {
+                    self.scheduleSSIDResolutionRetries()
+                }
+                Task { @MainActor in
+                    HotspotManager.shared.refreshHotspotState()
+                }
+                return
+            }
+
+            let internetLost     = self.wasInternetConnected && !internetNow
+            let internetRestored = !self.wasInternetConnected && internetNow
+            let wifiChanged      = (wifiNow != self.isConnectedToWifi)
+            let vpnChanged       = (vpnNow != self.isVPNActive)
+            let previousSSID     = self.wifiSSID
+
+            if wifiChanged {
+                Task { @MainActor in
+                    HotspotManager.shared.refreshHotspotState()
+                }
+            }
+
+            if self.hasInternetConnection != internetNow {
+                self.hasInternetConnection = internetNow
+            }
+            self.wasInternetConnected = internetNow
+            if self.isConnectedToWifi != wifiNow {
+                self.isConnectedToWifi = wifiNow
+            }
+
+            if wifiNow {
+                if !ssid.isEmpty && self.wifiSSID != ssid {
+                    self.wifiSSID = ssid
+                }
+            } else {
+                self.ssidRetryWorkItem?.cancel()
+                self.ssidRetryWorkItem = nil
+                if !self.wifiSSID.isEmpty {
+                    self.wifiSSID = ""
+                }
+            }
+
+            if self.isVPNActive != vpnNow {
+                self.isVPNActive = vpnNow
+            }
+
+            if internetLost {
+                self.scheduleDebouncedNoInternet()
+            } else if internetRestored {
+                if wifiNow {
+                    let resolvedForEvent = !ssid.isEmpty ? ssid : self.wifiSSID
+                    self.event = .wifiConnected(resolvedForEvent)
+                    if resolvedForEvent.isEmpty {
                         self.scheduleSSIDResolutionRetries()
                     }
-                    return
+                } else if vpnNow {
+                    let connectDate = self.vpnConnectedDate ?? Date()
+                    self.vpnConnectedDate = connectDate
+                    self.vpnTunnelName    = resolvedName
+                    self.event = .vpnConnected(tunnelName: resolvedName, connectedDate: connectDate)
+                } else {
+                    self.event = .internetRestored
                 }
-
-                let internetLost     = self.wasInternetConnected && !internetNow
-                let internetRestored = !self.wasInternetConnected && internetNow
-                let wifiChanged      = (wifiNow != self.isConnectedToWifi)
-                let vpnChanged       = (vpnNow != self.isVPNActive)
-                let previousSSID     = self.wifiSSID
-
-                if self.hasInternetConnection != internetNow {
-                    self.hasInternetConnection = internetNow
+            } else if vpnChanged {
+                if vpnNow {
+                    let connectDate = self.vpnConnectedDate ?? Date()
+                    self.vpnConnectedDate = connectDate
+                    self.vpnTunnelName    = resolvedName
+                    self.event = .vpnConnected(tunnelName: resolvedName, connectedDate: connectDate)
+                } else {
+                    self.vpnConnectedDate = nil
+                    self.vpnTunnelName    = ""
                 }
-                self.wasInternetConnected = internetNow
-                if self.isConnectedToWifi != wifiNow {
-                    self.isConnectedToWifi = wifiNow
-                }
-
+            } else if wifiChanged {
                 if wifiNow {
-                    if !ssid.isEmpty && self.wifiSSID != ssid {
-                        self.wifiSSID = ssid
+                    let resolvedForEvent = !ssid.isEmpty ? ssid : self.wifiSSID
+                    self.event = .wifiConnected(resolvedForEvent)
+                    if resolvedForEvent.isEmpty {
+                        self.scheduleSSIDResolutionRetries()
                     }
                 } else {
-                    self.ssidRetryWorkItem?.cancel()
-                    self.ssidRetryWorkItem = nil
-                    if !self.wifiSSID.isEmpty {
-                        self.wifiSSID = ""
-                    }
+                    self.event = .wifiDisconnected
                 }
-
-                if self.isVPNActive != vpnNow {
-                    self.isVPNActive = vpnNow
-                }
-
-                if internetLost {
-                    self.event = .noInternet
-                } else if internetRestored {
-                    self.event = .internetRestored
-                    if wifiNow {
-                        let resolvedForEvent = !ssid.isEmpty ? ssid : self.wifiSSID
-                        self.event = .wifiConnected(resolvedForEvent)
-                        if resolvedForEvent.isEmpty {
-                            self.scheduleSSIDResolutionRetries()
-                        }
-                    }
-                } else if vpnChanged {
-                    if vpnNow {
-                        let connectDate = self.vpnConnectedDate ?? Date()
-                        self.vpnConnectedDate = connectDate
-                        self.vpnTunnelName    = resolvedName
-                        self.event = .vpnConnected(tunnelName: resolvedName, connectedDate: connectDate)
-                    } else {
-                        self.vpnConnectedDate = nil
-                        self.vpnTunnelName    = ""
-                    }
-                } else if wifiChanged {
-                    if wifiNow {
-                        let resolvedForEvent = !ssid.isEmpty ? ssid : self.wifiSSID
-                        self.event = .wifiConnected(resolvedForEvent)
-                        if resolvedForEvent.isEmpty {
-                            self.scheduleSSIDResolutionRetries()
-                        }
-                    } else {
-                        self.event = .wifiDisconnected
-                    }
-                } else if wifiNow {
-                    if !ssid.isEmpty && ssid != previousSSID {
-                        self.event = .wifiConnected(ssid)
-                    } else if ssid.isEmpty && self.wifiSSID.isEmpty {
-                        self.scheduleSSIDResolutionRetries()
-                    }
+            } else if wifiNow {
+                if !ssid.isEmpty && ssid != previousSSID {
+                    self.event = .wifiConnected(ssid)
+                } else if ssid.isEmpty && self.wifiSSID.isEmpty {
+                    self.scheduleSSIDResolutionRetries()
                 }
             }
         }
-        monitor.start(queue: queue)
     }
 
     /// Scans active kernel network interfaces via `getifaddrs` for point-to-point tunnels

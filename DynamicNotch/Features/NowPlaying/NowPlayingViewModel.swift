@@ -14,6 +14,15 @@ extension Notification.Name {
 }
 
 @MainActor
+final class NowPlayingLyricsState: ObservableObject {
+    @Published var currentLyrics: TrackLyrics? = nil
+    @Published var isLoadingLyrics: Bool = false
+    @Published var lyricsLoadFailed: Bool = false
+    @Published var activeLyricIndex: Int? = nil
+    @Published var isInPrelude: Bool = false
+}
+
+@MainActor
 final class NowPlayingViewModel: ObservableObject {
 
     static let shared = NowPlayingViewModel()
@@ -29,19 +38,23 @@ final class NowPlayingViewModel: ObservableObject {
 
     // MARK: - Synchronized Lyrics & Audio Route State
 
-    @Published var currentLyrics: TrackLyrics? = nil
-    @Published var isLoadingLyrics: Bool = false
-    @Published var lyricsLoadFailed: Bool = false
-    @Published var isLyricsExpanded: Bool = false
+    let lyricsState = NowPlayingLyricsState()
+    @Published var isLyricsExpanded: Bool = false {
+        didSet {
+            if isLyricsExpanded {
+                fetchLyricsIfNeeded()
+            }
+        }
+    }
     @Published var isAudioRouteExpanded: Bool = false
     @Published var isVolumeExpanded: Bool = false
-    @Published var activeLyricIndex: Int? = nil
 
     private var tickTimer: AnyCancellable?
     private var lyricsFetchTask: Task<Void, Never>?
 
     private var lastSyncedTitle: String = ""
     private var lastSyncedArtist: String = ""
+    private var lastFetchedLyricsKey: String = ""
     private var lastIsPlaying: Bool = false
     private var currentDuration: TimeInterval = 0
 
@@ -55,7 +68,18 @@ final class NowPlayingViewModel: ObservableObject {
             lastSyncedArtist = info.artist
             liveElapsedTime = info.currentLiveElapsed
             isFavorited = MediaFavoritesManager.shared.isFavorited(track: info) || info.isFavorited
-            fetchLyrics(for: info)
+
+            lyricsFetchTask?.cancel()
+            lyricsFetchTask = nil
+            lyricsState.currentLyrics = nil
+            lyricsState.activeLyricIndex = nil
+            lyricsState.isInPrelude = false
+            lyricsState.lyricsLoadFailed = false
+            lyricsState.isLoadingLyrics = false
+            lastFetchedLyricsKey = ""
+            if isLyricsExpanded {
+                fetchLyricsIfNeeded()
+            }
 
             if info.appName.lowercased().contains("spotify") || SpotifyAPIService.shared.isSpotifyRunning {
                 Task {
@@ -78,9 +102,9 @@ final class NowPlayingViewModel: ObservableObject {
             let serverElapsed = info.currentLiveElapsed
             let divergence = abs(serverElapsed - liveElapsedTime)
 
-            // Detect seek forward/backward (> 2.0s divergence) or loop-back to start (was > 5s, now < 3s)
+            // Detect seek forward/backward (> 2.0s divergence), loop-back to start, or resume after unmount
             let isLoopedBack = (liveElapsedTime > 5.0 && serverElapsed < 3.0)
-            if divergence > 2.0 || isLoopedBack {
+            if divergence > 2.0 || isLoopedBack || tickTimer == nil {
                 liveElapsedTime = serverElapsed
             }
         } else {
@@ -88,7 +112,9 @@ final class NowPlayingViewModel: ObservableObject {
             liveElapsedTime = info.elapsedTime
         }
 
-        accentColor = info.accentColor
+        if accentColor != info.accentColor {
+            accentColor = info.accentColor
+        }
 
         // Only restart the tick timer when play/pause state actually changes,
         // on a new track, or if the timer died. Recreating every second would interrupt
@@ -101,7 +127,7 @@ final class NowPlayingViewModel: ObservableObject {
             tickTimer = nil
 
             if info.isPlaying {
-                tickTimer = Timer.publish(every: 1.0, on: .main, in: .common)
+                tickTimer = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
                     .autoconnect()
                     .sink { [weak self] _ in
                         guard let self else { return }
@@ -118,7 +144,40 @@ final class NowPlayingViewModel: ObservableObject {
         }
     }
 
+    func pauseTickTimer() {
+        tickTimer?.cancel()
+        tickTimer = nil
+    }
+
+    func clearTrack() {
+        tickTimer?.cancel()
+        tickTimer = nil
+        lyricsFetchTask?.cancel()
+        lyricsFetchTask = nil
+
+        currentTrack = nil
+        lastIsPlaying = false
+        lastSyncedTitle = ""
+        lastSyncedArtist = ""
+        lastFetchedLyricsKey = ""
+        currentDuration = 0
+        lyricsState.currentLyrics = nil
+        lyricsState.activeLyricIndex = nil
+        lyricsState.isInPrelude = false
+        lyricsState.isLoadingLyrics = false
+        lyricsState.lyricsLoadFailed = false
+    }
+
     // MARK: - Lyrics & Audio Route Management
+
+    func fetchLyricsIfNeeded() {
+        guard isLyricsExpanded, let info = currentTrack, !info.title.isEmpty else { return }
+        let key = "\(info.artist.lowercased())|\(info.title.lowercased())"
+        if key != lastFetchedLyricsKey || (lyricsState.currentLyrics == nil && !lyricsState.isLoadingLyrics && !lyricsState.lyricsLoadFailed) {
+            lastFetchedLyricsKey = key
+            fetchLyrics(for: info)
+        }
+    }
 
     func toggleLyrics() {
         NotificationCenter.default.post(
@@ -143,10 +202,11 @@ final class NowPlayingViewModel: ObservableObject {
 
     private func fetchLyrics(for info: NowPlayingInfo) {
         lyricsFetchTask?.cancel()
-        currentLyrics = nil
-        activeLyricIndex = nil
-        lyricsLoadFailed = false
-        isLoadingLyrics = true
+        lyricsState.currentLyrics = nil
+        lyricsState.activeLyricIndex = nil
+        lyricsState.isInPrelude = false
+        lyricsState.lyricsLoadFailed = false
+        lyricsState.isLoadingLyrics = true
 
         let title = info.title
         let artist = info.artist
@@ -161,30 +221,39 @@ final class NowPlayingViewModel: ObservableObject {
                 duration: duration
             )
             guard let self, !Task.isCancelled else { return }
-            self.isLoadingLyrics = false
+            self.lyricsState.isLoadingLyrics = false
             if let lyrics, lyrics.hasLyrics {
-                self.currentLyrics = lyrics
-                self.lyricsLoadFailed = false
+                self.lyricsState.currentLyrics = lyrics
+                self.lyricsState.lyricsLoadFailed = false
                 self.updateActiveLyricIndex(for: self.liveElapsedTime)
             } else {
-                self.currentLyrics = nil
-                self.lyricsLoadFailed = true
+                self.lyricsState.currentLyrics = nil
+                self.lyricsState.isInPrelude = false
+                self.lyricsState.lyricsLoadFailed = true
             }
         }
     }
 
     func updateActiveLyricIndex(for time: TimeInterval) {
-        guard let lyrics = currentLyrics, lyrics.isSynced, !lyrics.lines.isEmpty else {
-            if activeLyricIndex != nil {
-                activeLyricIndex = nil
+        guard let lyrics = lyricsState.currentLyrics, lyrics.isSynced, !lyrics.lines.isEmpty else {
+            if lyricsState.activeLyricIndex != nil {
+                lyricsState.activeLyricIndex = nil
+            }
+            if lyricsState.isInPrelude {
+                lyricsState.isInPrelude = false
             }
             return
         }
 
+        let inPrelude = lyrics.lines.first.map { time < $0.timestamp - 1.5 } ?? false
+        if lyricsState.isInPrelude != inPrelude {
+            lyricsState.isInPrelude = inPrelude
+        }
+
         // Find the latest lyric line whose timestamp <= current time (+0.15s anticipation window)
         let idx = lyrics.lines.lastIndex(where: { $0.timestamp <= (time + 0.15) })
-        if activeLyricIndex != idx {
-            activeLyricIndex = idx
+        if lyricsState.activeLyricIndex != idx {
+            lyricsState.activeLyricIndex = idx
         }
     }
 

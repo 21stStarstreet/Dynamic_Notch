@@ -15,7 +15,7 @@ import Combine
 import AppKit
 
 @MainActor
-final class TimerObserver: ObservableObject {
+final class TimerObserver: ObservableObject, ObserverLifecycleManaging {
 
     enum ActiveSource: Equatable {
         case none
@@ -41,9 +41,13 @@ final class TimerObserver: ObservableObject {
     private var cancelledTimerIDString: String? = nil
     private var cancelledTimerDuration: TimeInterval? = nil
     private var dismissedTimerIDs: Set<String> = []
+    private var dismissedTimerOrder: [String] = []
+    private let maxDismissedTimerIDs = 50
 
     private var uiExpirationWorkItem: DispatchWorkItem?
     private var completionWorkItem: DispatchWorkItem?
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
 
     private var isTurkish: Bool {
         Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
@@ -51,12 +55,13 @@ final class TimerObserver: ObservableObject {
 
     // MARK: - Initialization / Deinitialization
 
-    convenience init() {
+    convenience init(autoStart: Bool = true) {
         self.init(
             clockMonitor: ClockTimerMonitor(),
             clockController: ClockTimerController(),
             localTimerVM: LocalTimerViewModel(),
-            soundPlayer: TimerSoundPlayer.shared
+            soundPlayer: TimerSoundPlayer.shared,
+            autoStart: autoStart
         )
     }
 
@@ -64,14 +69,16 @@ final class TimerObserver: ObservableObject {
         clockMonitor: ClockTimerMonitoring,
         clockController: ClockTimerControlling,
         localTimerVM: LocalTimerViewModel,
-        soundPlayer: TimerSoundPlaying
+        soundPlayer: TimerSoundPlaying,
+        autoStart: Bool = true
     ) {
         self.clockMonitor = clockMonitor
         self.clockController = clockController
         self.localTimerVM = localTimerVM
         self.soundPlayer = soundPlayer
+        self.isLifecycleStarted = autoStart
 
-        setupSubsystems()
+        setupSubsystems(autoStart: autoStart)
     }
 
     deinit {
@@ -81,16 +88,65 @@ final class TimerObserver: ObservableObject {
         localTimerVM.stop()
     }
 
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            clockMonitor.startMonitoring()
+        }
+    }
+
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        uiExpirationWorkItem?.cancel()
+        uiExpirationWorkItem = nil
+        completionWorkItem?.cancel()
+        completionWorkItem = nil
+        clockMonitor.stopMonitoring()
+        localTimerVM.stop()
+        soundPlayer.stop()
+        activeTimer = nil
+        activeSource = .none
+    }
+
+    func shutdown() {
+        isLifecycleStarted = false
+        uiExpirationWorkItem?.cancel()
+        uiExpirationWorkItem = nil
+        completionWorkItem?.cancel()
+        completionWorkItem = nil
+        clockMonitor.stopMonitoringSynchronously()
+        localTimerVM.stop()
+        soundPlayer.stop()
+        activeTimer = nil
+        activeSource = .none
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            if activeTimer == nil {
+                clockMonitor.stopMonitoring()
+            }
+        } else if isLifecycleStarted {
+            clockMonitor.startMonitoring()
+        }
+    }
+
     // MARK: - Subsystems Setup
 
-    private func setupSubsystems() {
+    private func setupSubsystems(autoStart: Bool) {
         // 1. Clock.app / MobileTimer system monitor callback
         clockMonitor.onSnapshotChange = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 self?.handleClockSnapshot(snapshot)
             }
         }
-        clockMonitor.startMonitoring()
+        if autoStart {
+            clockMonitor.startMonitoring()
+        }
 
         // 2. Local Timer ViewModel callbacks
         localTimerVM.onTick = { [weak self] _ in
@@ -327,6 +383,7 @@ final class TimerObserver: ObservableObject {
         cancelledTimerIDString = nil
         cancelledTimerDuration = nil
         dismissedTimerIDs.removeAll()
+        dismissedTimerOrder.removeAll()
 
         activeSource = .local
 
@@ -414,7 +471,7 @@ final class TimerObserver: ObservableObject {
             isManuallyCancelled = true
             if let id = activeTimer?.id.uuidString {
                 cancelledTimerIDString = id
-                dismissedTimerIDs.insert(id)
+                recordDismissedTimerID(id)
             }
             if let dur = activeTimer?.totalDuration {
                 cancelledTimerDuration = dur
@@ -434,6 +491,15 @@ final class TimerObserver: ObservableObject {
 
         activeTimer = nil
         activeSource = .none
+    }
+
+    private func recordDismissedTimerID(_ id: String) {
+        guard dismissedTimerIDs.insert(id).inserted else { return }
+        dismissedTimerOrder.append(id)
+        while dismissedTimerOrder.count > maxDismissedTimerIDs {
+            let evicted = dismissedTimerOrder.removeFirst()
+            dismissedTimerIDs.remove(evicted)
+        }
     }
 
     /// Adds incremental seconds (e.g. +60s) to the active countdown.

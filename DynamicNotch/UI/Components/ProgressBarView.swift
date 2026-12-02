@@ -20,6 +20,9 @@ struct ProgressBarView: View {
     var tint: Color = .white
     var backgroundColor: Color = .white.opacity(0.18)
     var isIndeterminate: Bool = false
+    var isPaused: Bool = false
+
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
 
     private var clampedProgress: CGFloat {
         CGFloat(min(max(progress, 0.0), 1.0))
@@ -27,7 +30,7 @@ struct ProgressBarView: View {
 
     var body: some View {
         if isIndeterminate {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused || !isNotchContentVisible)) { timeline in
                 Canvas { context, size in
                     let radius = size.height / 2.0
                     let bgRect = CGRect(origin: .zero, size: size)

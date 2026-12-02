@@ -9,6 +9,8 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+public let localShelfDragTypeIdentifier = "com.dynamicnotch.shelf.item"
+
 struct ShelfView: View {
 
     @ObservedObject private var manager = ShelfManager.shared
@@ -16,6 +18,8 @@ struct ShelfView: View {
 
     @State private var hoveredItemId: UUID? = nil
     @State private var isTargeted: Bool = false
+    @State private var didBeginDragInteraction: Bool = false
+    @State private var dragEndMonitorTask: Task<Void, Never>? = nil
 
     private let accentColor = Color(red: 0.22, green: 0.62, blue: 1.0) // Apple System Cyan-Blue
 
@@ -44,6 +48,16 @@ struct ShelfView: View {
         }
         .onChange(of: isTargeted) { _, newValue in
             manager.isDropZoneTargeted = newValue
+        }
+        .onDisappear {
+            dragEndMonitorTask?.cancel()
+            dragEndMonitorTask = nil
+            manager.isDropZoneTargeted = false
+            NotchViewModel.shared?.setHoveringInteractiveScrollZone(false)
+            if didBeginDragInteraction {
+                didBeginDragInteraction = false
+                NotchViewModel.shared?.endControlInteraction(delay: 0.0)
+            }
         }
     }
 
@@ -76,40 +90,25 @@ struct ShelfView: View {
 
             HStack(spacing: 6) {
                 if !manager.items.isEmpty {
-                    Button {
+                    AppleTintedCapsuleButton(
+                        title: "Temizle",
+                        systemImage: "xmark",
+                        role: .destructive,
+                        size: .micro,
+                        fillsWidth: false
+                    ) {
                         manager.clearAll()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                            Text("Temizle")
-                                .font(.system(size: 9.5, weight: .medium))
-                        }
-                        .foregroundColor(.white.opacity(0.60))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.08))
-                        )
                     }
-                    .buttonStyle(.plain)
                 }
 
                 if let onDismiss {
-                    Button {
-                        onDismiss()
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundColor(.white.opacity(0.50))
-                            .padding(4)
-                            .background(
-                                Circle()
-                                    .fill(Color.white.opacity(0.08))
-                            )
-                    }
-                    .buttonStyle(.plain)
+                    AppleTintedIconCircleButton(
+                        systemImage: "chevron.up",
+                        role: .neutral,
+                        diameter: 24,
+                        iconSize: 9,
+                        action: onDismiss
+                    )
                 }
             }
         }
@@ -142,7 +141,12 @@ struct ShelfView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(isHighlighted ? accentColor : .white.opacity(0.70))
                         .scaleEffect(isHighlighted ? 1.15 : 1.0)
-                        .animation(.easeInOut(duration: 0.3).repeatForever(autoreverses: true), value: isHighlighted)
+                        .animation(
+                            isHighlighted
+                                ? .easeInOut(duration: 0.3).repeatForever(autoreverses: true)
+                                : .easeOut(duration: 0.15),
+                            value: isHighlighted
+                        )
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -167,7 +171,7 @@ struct ShelfView: View {
 
     private var itemsScrollView: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            LazyHStack(spacing: 8) {
                 ForEach(manager.items) { item in
                     itemCard(for: item)
                 }
@@ -231,7 +235,24 @@ struct ShelfView: View {
             )
             // Enable dragging item OUT of the shelf to any destination
             .onDrag {
+                didBeginDragInteraction = true
                 NotchViewModel.shared?.beginControlInteraction()
+                dragEndMonitorTask?.cancel()
+                dragEndMonitorTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    let deadline = Date().addingTimeInterval(15.0)
+                    while !Task.isCancelled && Date() < deadline {
+                        if NSEvent.pressedMouseButtons == 0 {
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    guard !Task.isCancelled else { return }
+                    if didBeginDragInteraction {
+                        didBeginDragInteraction = false
+                        NotchViewModel.shared?.endControlInteraction(delay: 0.3)
+                    }
+                }
                 let provider = NSItemProvider(object: item.url as NSURL)
                 provider.registerDataRepresentation(
                     forTypeIdentifier: localShelfDragTypeIdentifier,

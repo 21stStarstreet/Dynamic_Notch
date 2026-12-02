@@ -13,7 +13,7 @@ import Combine
 import AppKit
 
 @MainActor
-final class CalendarManager: ObservableObject {
+final class CalendarManager: ObservableObject, ObserverLifecycleManaging {
 
     static let shared = CalendarManager()
 
@@ -30,12 +30,19 @@ final class CalendarManager: ObservableObject {
         todayEvents.count + todayReminders.count
     }
 
+    var todayScheduleItems: [CalendarEventItem] {
+        (todayEvents + todayReminders).sorted { $0.startDate < $1.startDate }
+    }
+
     func nextItem(after item: CalendarEventItem) -> CalendarEventItem? {
         guard !item.isPlaceholder else { return nil }
-        if let nextEvent = todayEvents.first(where: { $0.id != item.id && $0.startDate > item.startDate }) {
-            return nextEvent
+        let all = todayScheduleItems
+        guard all.count > 1 else { return nil }
+        if let idx = all.firstIndex(where: { $0.id == item.id }) {
+            return all[(idx + 1) % all.count]
         }
-        return todayReminders.first(where: { $0.id != item.id })
+        return all.first(where: { $0.id != item.id && $0.startDate > item.startDate })
+            ?? all.first(where: { $0.id != item.id })
     }
 
     private var hasRemindersAccess: Bool {
@@ -53,9 +60,20 @@ final class CalendarManager: ObservableObject {
     // MARK: - Private Properties
 
     nonisolated(unsafe) private let eventStore = EKEventStore()
+    private let eventStoreQueue = DispatchQueue(
+        label: "com.nutreon.dynamicnotch.calendar.eventstore",
+        qos: .userInitiated
+    )
     private var cancellables = Set<AnyCancellable>()
-    private var periodicRefreshTimer: AnyCancellable?
-    private var alertedEventKeys: Set<String> = []
+    private var nextTransitionWorkItem: DispatchWorkItem?
+    private var alertedEventExpirations: [String: Date] = [:]
+    private let maxAlertedEventEntries = 200
+    private var fetchGeneration: UInt64 = 0
+    private var lastObservedEnabled: Bool = true
+    private var lastObservedLeadMinutes: Int = 10
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
+    private var suppressStoreChangedUntil: Date = .distantPast
 
     // MARK: - Preferences
 
@@ -77,9 +95,50 @@ final class CalendarManager: ObservableObject {
     // MARK: - Initialization
 
     private init() {
+        lastObservedEnabled = isEnabled
+        lastObservedLeadMinutes = alertLeadTimeMinutes
         checkAuthorizationStatus()
         setupNotificationObservers()
-        startPeriodicTimer()
+        updateActiveAndUpcomingState()
+    }
+
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if cancellables.isEmpty {
+            setupNotificationObservers()
+        }
+        if !isLifecyclePaused {
+            checkAuthorizationStatus(fetchOnAccess: true)
+            updateActiveAndUpcomingState()
+        }
+    }
+
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        fetchGeneration &+= 1
+        nextTransitionWorkItem?.cancel()
+        nextTransitionWorkItem = nil
+        cancellables.removeAll()
+        if activeOrNextEvent != nil {
+            activeOrNextEvent = nil
+        }
+        if isMeetingActiveOrImminent {
+            isMeetingActiveOrImminent = false
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            nextTransitionWorkItem?.cancel()
+            nextTransitionWorkItem = nil
+        } else if isLifecycleStarted {
+            fetchEvents()
+            updateActiveAndUpcomingState()
+        }
     }
 
     // MARK: - Permissions & Setup
@@ -130,11 +189,14 @@ final class CalendarManager: ObservableObject {
     }
 
     private func setupNotificationObservers() {
-        // Observe system calendar changes (new events added, deleted, moved)
-        NotificationCenter.default.publisher(for: .EKEventStoreChanged, object: eventStore)
-            .receive(on: DispatchQueue.main)
+        guard cancellables.isEmpty else { return }
+        // Observe system calendar & reminder store changes (new, deleted, moved), debounced across iCloud bursts
+        NotificationCenter.default.publisher(for: .EKEventStoreChanged, object: nil)
+            .debounce(for: .milliseconds(350), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.fetchEvents()
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                guard Date() >= self.suppressStoreChangedUntil else { return }
+                self.fetchEvents(resetStore: true)
             }
             .store(in: &cancellables)
 
@@ -142,31 +204,43 @@ final class CalendarManager: ObservableObject {
         NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemClockDidChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.fetchEvents()
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                self.fetchEvents()
             }
             .store(in: &cancellables)
 
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.fetchEvents()
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                self.fetchEvents()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isLifecycleStarted else { return }
+                let currentEnabled = self.isEnabled
+                let currentLead = self.alertLeadTimeMinutes
+                if currentEnabled != self.lastObservedEnabled || currentLead != self.lastObservedLeadMinutes {
+                    self.lastObservedEnabled = currentEnabled
+                    self.lastObservedLeadMinutes = currentLead
+                    if !self.isLifecyclePaused {
+                        self.updateActiveAndUpcomingState()
+                    }
+                }
             }
             .store(in: &cancellables)
     }
 
-    private func startPeriodicTimer() {
-        periodicRefreshTimer?.cancel()
-        // Check every 15 seconds with tolerance to keep countdown accurate and trigger alerts promptly
-        periodicRefreshTimer = Timer.publish(every: 15.0, tolerance: 3.0, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.updateActiveAndUpcomingState()
-            }
-    }
-
     // MARK: - Event Fetching & Parsing
 
-    func fetchEvents(completion: (() -> Void)? = nil) {
+    func fetchEvents(resetStore: Bool = false, completion: (() -> Void)? = nil) {
+        guard isLifecycleStarted else {
+            completion?()
+            return
+        }
         let canFetchEvents = hasAccess
         let canFetchReminders = hasRemindersAccess
 
@@ -182,6 +256,10 @@ final class CalendarManager: ObservableObject {
             return
         }
 
+        if resetStore {
+            suppressStoreChangedUntil = Date().addingTimeInterval(0.8)
+        }
+
         let calendar = Calendar.current
         let now = Date()
         let startOfDay = calendar.startOfDay(for: now)
@@ -191,10 +269,17 @@ final class CalendarManager: ObservableObject {
         }
         let endOfToday = endOfDay.addingTimeInterval(-1)
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        fetchGeneration &+= 1
+        let generation = fetchGeneration
+
+        eventStoreQueue.async { [weak self] in
             guard let self else {
                 Task { @MainActor in completion?() }
                 return
+            }
+
+            if resetStore {
+                self.eventStore.reset()
             }
 
             let parsedEvents: [CalendarEventItem]
@@ -234,15 +319,22 @@ final class CalendarManager: ObservableObject {
                 parsedEvents = []
             }
 
-            let finalize: ([CalendarEventItem]) -> Void = { parsedReminders in
-                Task { @MainActor in
-                    if self.todayEvents != parsedEvents {
-                        self.todayEvents = parsedEvents
+            let finalize: ([CalendarEventItem]) -> Void = { [weak self] parsedReminders in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        completion?()
+                        return
                     }
-                    if self.todayReminders != parsedReminders {
-                        self.todayReminders = parsedReminders
+                    if self.fetchGeneration == generation {
+                        if self.todayEvents != parsedEvents {
+                            self.todayEvents = parsedEvents
+                        }
+                        if self.todayReminders != parsedReminders {
+                            self.todayReminders = parsedReminders
+                        }
+                        self.pruneExpiredAlertedKeys(now: Date())
+                        self.updateActiveAndUpcomingState()
                     }
-                    self.updateActiveAndUpcomingState()
                     completion?()
                 }
             }
@@ -299,8 +391,22 @@ final class CalendarManager: ObservableObject {
 
     // MARK: - Active & Upcoming State Computation
 
+    private func pruneExpiredAlertedKeys(now: Date) {
+        alertedEventExpirations = alertedEventExpirations.filter { $0.value >= now }
+        if alertedEventExpirations.count > maxAlertedEventEntries {
+            let newestEntries = alertedEventExpirations
+                .sorted { $0.value > $1.value }
+                .prefix(maxAlertedEventEntries)
+            alertedEventExpirations = Dictionary(uniqueKeysWithValues: newestEntries.map { ($0.key, $0.value) })
+        }
+    }
+
     private func updateActiveAndUpcomingState() {
-        guard isEnabled else {
+        let now = Date()
+        pruneExpiredAlertedKeys(now: now)
+        defer { scheduleNextStateTransitionTimer(now: now) }
+
+        guard isLifecycleStarted && isEnabled else {
             if self.activeOrNextEvent != nil {
                 self.activeOrNextEvent = nil
             }
@@ -309,8 +415,6 @@ final class CalendarManager: ObservableObject {
             }
             return
         }
-
-        let now = Date()
 
         // 1. Check for currently happening meeting
         if let current = todayEvents.first(where: { $0.isHappeningNow }) {
@@ -349,14 +453,57 @@ final class CalendarManager: ObservableObject {
         }
     }
 
+    private func scheduleNextStateTransitionTimer(now: Date) {
+        nextTransitionWorkItem?.cancel()
+        nextTransitionWorkItem = nil
+
+        guard isLifecycleStarted && !isLifecyclePaused && isEnabled && (hasAccess || hasRemindersAccess) else { return }
+
+        var candidates: [Date] = []
+        if let current = todayEvents.first(where: { $0.isHappeningNow }) {
+            candidates.append(current.endDate)
+        }
+        if let next = todayEvents.first(where: { $0.startDate > now }) {
+            candidates.append(next.startDate.addingTimeInterval(-15 * 60))
+            candidates.append(next.startDate.addingTimeInterval(-TimeInterval(alertLeadTimeMinutes * 60)))
+            candidates.append(next.startDate)
+            candidates.append(next.endDate)
+        }
+
+        let startOfTomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now))?
+            .addingTimeInterval(2.0)
+
+        let nextEventBoundary = candidates.filter { $0 > now }.min()
+
+        if let nextEventBoundary,
+           startOfTomorrow == nil || nextEventBoundary < startOfTomorrow! {
+            let delay = max(1.0, nextEventBoundary.timeIntervalSince(now))
+            let item = DispatchWorkItem { [weak self] in
+                self?.updateActiveAndUpcomingState()
+            }
+            nextTransitionWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        } else if let rollover = startOfTomorrow, rollover > now {
+            let delay = max(1.0, rollover.timeIntervalSince(now))
+            let item = DispatchWorkItem { [weak self] in
+                self?.fetchEvents()
+            }
+            nextTransitionWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
     private func checkAlertTrigger(for event: CalendarEventItem) {
         let leadSeconds = Double(alertLeadTimeMinutes * 60)
         let timeUntil = event.timeUntilStart
         let eventKey = "\(event.id)_\(alertLeadTimeMinutes)"
 
         // If event starts within the lead time (and hasn't started yet, and not already alerted)
-        if timeUntil > 0 && timeUntil <= leadSeconds && !alertedEventKeys.contains(eventKey) {
-            alertedEventKeys.insert(eventKey)
+        if timeUntil > 0 && timeUntil <= leadSeconds && alertedEventExpirations[eventKey] == nil {
+            alertedEventExpirations[eventKey] = event.endDate
+            if alertedEventExpirations.count > maxAlertedEventEntries {
+                pruneExpiredAlertedKeys(now: Date())
+            }
             onEventAlertTriggered?(event)
         }
     }
@@ -400,7 +547,7 @@ final class CalendarManager: ObservableObject {
         if let idx = todayReminders.firstIndex(where: { $0.id == id }) {
             todayReminders.remove(at: idx)
         }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        eventStoreQueue.async { [weak self] in
             guard let self else { return }
             if let reminder = self.eventStore.calendarItem(withIdentifier: id) as? EKReminder {
                 reminder.isCompleted = true

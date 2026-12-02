@@ -8,6 +8,7 @@
 
 import SwiftUI
 import AppKit
+import ImageIO
 import Vision
 
 struct ScreenshotAlertView: View {
@@ -17,19 +18,14 @@ struct ScreenshotAlertView: View {
     var notchBottomY: CGFloat = 0
     let onDismiss: () -> Void
 
-    @State private var isHoveringCopy: Bool = false
     @State private var isCopied: Bool = false
-    @State private var isHoveringOCR: Bool = false
     @State private var isOCRDone: Bool = false
-    @State private var isHoveringAirDrop: Bool = false
-    @State private var isHoveringWhatsApp: Bool = false
-    @State private var isHoveringShare: Bool = false
     @State private var isHoveringHero: Bool = false
-    @State private var isHoveringClose: Bool = false
     @State private var shareButtonView: NSView? = nil
 
     private let appleBlue     = Color(red: 0.04, green: 0.52, blue: 1.0)
     private let whatsAppGreen = Color(red: 0.16, green: 0.78, blue: 0.38)
+    private let ocrPurple     = Color(red: 0.75, green: 0.35, blue: 0.95)
 
     private var isTurkish: Bool {
         Locale.current.language.languageCode?.identifier.hasPrefix("tr") == true
@@ -77,20 +73,13 @@ struct ScreenshotAlertView: View {
 
             Spacer(minLength: 4)
 
-            Button {
-                onDismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundColor(isHoveringClose ? .white : .white.opacity(0.55))
-                    .frame(width: 18, height: 18)
-                    .background(
-                        Circle()
-                            .fill(isHoveringClose ? Color.white.opacity(0.20) : Color.white.opacity(0.08))
-                    )
-            }
-            .buttonStyle(.plain)
-            .onHover { isHoveringClose = $0 }
+            AppleTintedIconCircleButton(
+                systemImage: "xmark",
+                role: .neutral,
+                diameter: 20,
+                iconSize: 8.5,
+                action: onDismiss
+            )
             .help(isTurkish ? "Kapat" : "Dismiss")
         }
         .frame(width: heroWidth)
@@ -159,33 +148,14 @@ struct ScreenshotAlertView: View {
         .padding(.bottom, 2)
     }
 
-    private var copyButtonFillColor: Color {
-        if isCopied {
-            return Color.notchGreen.opacity(0.92)
-        } else if isHoveringCopy {
-            return Color.white.opacity(0.24)
-        } else {
-            return Color.white.opacity(0.12)
-        }
-    }
-
-    private var copyButtonStrokeColor: Color {
-        if isCopied {
-            return Color.white.opacity(0.50)
-        } else if isHoveringCopy {
-            return Color.white.opacity(0.35)
-        } else {
-            return Color.white.opacity(0.20)
-        }
-    }
-
-    private var copyButtonShadowColor: Color {
-        isCopied ? Color.notchGreen.opacity(0.45) : Color.black.opacity(0.30)
-    }
-
     // 1. Copy Only Button (Sadece Kopyala)
     private var copyButton: some View {
-        Button {
+        AppleTintedIconCircleButton(
+            systemImage: isCopied ? "checkmark" : "doc.on.doc.fill",
+            role: isCopied ? .success : .neutral,
+            diameter: 38,
+            iconSize: 15
+        ) {
             guard !isCopied else { return }
             observer.copyToClipboard(for: item)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.70)) {
@@ -194,40 +164,21 @@ struct ScreenshotAlertView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                 onDismiss()
             }
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(copyButtonFillColor)
-                    .frame(width: 38, height: 38)
-                    .overlay(
-                        Circle().stroke(copyButtonStrokeColor, lineWidth: 1)
-                    )
-                    .shadow(color: copyButtonShadowColor, radius: 4, x: 0, y: 2)
-
-                if isCopied {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
-                } else {
-                    Image(systemName: "doc.on.doc.fill")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundColor(.white)
-                }
-            }
-            .scaleEffect(isHoveringCopy ? 1.08 : 1.0)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHoveringCopy)
         }
-        .buttonStyle(.plain)
-        .onHover { isHoveringCopy = $0 }
         .help(isTurkish ? "Panoya Kopyala (Sadece Kopyala)" : "Copy to Clipboard")
     }
 
     // 1b. OCR Text Copy Button (Metni Kopyala)
     private var ocrButton: some View {
-        Button {
+        AppleTintedIconCircleButton(
+            systemImage: isOCRDone ? "checkmark" : "text.viewfinder",
+            role: isOCRDone ? .success : .custom(ocrPurple),
+            diameter: 38,
+            iconSize: 15
+        ) {
             guard !isOCRDone else { return }
             Task {
-                let recognized = await VisionOCRService.shared.recognizeText(from: item.thumbnail)
+                let recognized = await VisionOCRService.shared.recognizeText(fromFileURL: item.fileURL, fallbackImage: item.thumbnail)
                 await MainActor.run {
                     if let text = recognized, !text.isEmpty {
                         NSPasteboard.general.clearContents()
@@ -244,89 +195,49 @@ struct ScreenshotAlertView: View {
                     }
                 }
             }
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(isOCRDone ? Color.notchGreen.opacity(0.92) : (isHoveringOCR ? Color(red: 0.58, green: 0.28, blue: 0.86) : Color(red: 0.50, green: 0.22, blue: 0.78).opacity(0.85)))
-                    .frame(width: 38, height: 38)
-                    .overlay(
-                        Circle().stroke(Color.white.opacity(isHoveringOCR ? 0.40 : 0.22), lineWidth: 1)
-                    )
-                    .shadow(color: Color(red: 0.50, green: 0.22, blue: 0.78).opacity(0.35), radius: 4, x: 0, y: 2)
-
-                if isOCRDone {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
-                } else {
-                    Image(systemName: "text.viewfinder")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                }
-            }
-            .scaleEffect(isHoveringOCR ? 1.08 : 1.0)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHoveringOCR)
         }
-        .buttonStyle(.plain)
-        .onHover { isHoveringOCR = $0 }
         .help(isTurkish ? "Metni Kopyala (OCR)" : "Copy Text (OCR)")
     }
 
     // 2. AirDrop Button
     private var airDropButton: some View {
-        Button {
+        AppleTintedCustomCircleButton(
+            role: .custom(appleBlue),
+            diameter: 38
+        ) {
+            AirDropIconView(color: appleBlue)
+        } action: {
             observer.shareViaAirDrop(for: item)
             onDismiss()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(isHoveringAirDrop ? appleBlue.opacity(0.95) : appleBlue.opacity(0.82))
-                    .frame(width: 38, height: 38)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.white.opacity(isHoveringAirDrop ? 0.40 : 0.22), lineWidth: 1)
-                    )
-                    .shadow(color: appleBlue.opacity(0.40), radius: 5, x: 0, y: 2)
-
-                AirDropIconView()
-            }
-            .scaleEffect(isHoveringAirDrop ? 1.08 : 1.0)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHoveringAirDrop)
         }
-        .buttonStyle(.plain)
-        .onHover { isHoveringAirDrop = $0 }
         .help(isTurkish ? "AirDrop ile Paylaş" : "Share via AirDrop")
     }
 
     // 3. WhatsApp Button
     private var whatsAppButton: some View {
-        Button {
+        AppleTintedCustomCircleButton(
+            role: .custom(whatsAppGreen),
+            diameter: 38
+        ) {
+            WhatsAppIconView(color: whatsAppGreen)
+        } action: {
             observer.shareViaWhatsApp(for: item)
             onDismiss()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(isHoveringWhatsApp ? whatsAppGreen.opacity(0.95) : whatsAppGreen.opacity(0.82))
-                    .frame(width: 38, height: 38)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.white.opacity(isHoveringWhatsApp ? 0.40 : 0.22), lineWidth: 1)
-                    )
-                    .shadow(color: whatsAppGreen.opacity(0.40), radius: 5, x: 0, y: 2)
-
-                WhatsAppIconView()
-            }
-            .scaleEffect(isHoveringWhatsApp ? 1.08 : 1.0)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHoveringWhatsApp)
         }
-        .buttonStyle(.plain)
-        .onHover { isHoveringWhatsApp = $0 }
         .help(isTurkish ? "WhatsApp ile Paylaş" : "Share via WhatsApp")
     }
 
     // 4. Universal Share Button
     private var shareButton: some View {
-        Button {
+        AppleTintedCustomCircleButton(
+            role: .neutral,
+            diameter: 38
+        ) {
+            Image(systemName: "square.and.arrow.up")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(AppleTintedCapsuleRole.neutral.foregroundColor)
+                .offset(y: -1)
+        } action: {
             observer.openUniversalSharePicker(
                 for: item,
                 relativeTo: shareButtonView,
@@ -334,28 +245,8 @@ struct ScreenshotAlertView: View {
             ) {
                 onDismiss()
             }
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(isHoveringShare ? Color.white.opacity(0.24) : Color.white.opacity(0.12))
-                    .frame(width: 38, height: 38)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.white.opacity(isHoveringShare ? 0.35 : 0.20), lineWidth: 1)
-                    )
-                    .shadow(color: Color.black.opacity(0.30), radius: 4, x: 0, y: 2)
-
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.white)
-                    .offset(y: -1)
-            }
-            .background(NSViewAccessor { shareButtonView = $0 })
-            .scaleEffect(isHoveringShare ? 1.08 : 1.0)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHoveringShare)
         }
-        .buttonStyle(.plain)
-        .onHover { isHoveringShare = $0 }
+        .background(NSViewAccessor { shareButtonView = $0 })
         .help(isTurkish ? "Diğer Paylaşım Seçenekleri…" : "More Share Options…")
     }
 }
@@ -363,27 +254,29 @@ struct ScreenshotAlertView: View {
 // MARK: - AirDrop Official Icon View
 
 struct AirDropIconView: View {
-    private var officialSidebarIcon: NSImage? {
+    var color: Color = .white
+
+    private static let officialSidebarIcon: NSImage? = {
         let path = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/SidebarAirDrop.icns"
-        if FileManager.default.fileExists(atPath: path),
-           let img = NSImage(contentsOfFile: path) {
-            img.isTemplate = true
-            return img
+        guard FileManager.default.fileExists(atPath: path),
+              let img = NSImage(contentsOfFile: path) else {
+            return nil
         }
-        return nil
-    }
+        img.isTemplate = true
+        return img
+    }()
 
     var body: some View {
-        if let icon = officialSidebarIcon {
+        if let icon = Self.officialSidebarIcon {
             Image(nsImage: icon)
                 .renderingMode(.template)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .foregroundColor(.white)
+                .foregroundColor(color)
                 .frame(width: 22, height: 22)
         } else {
             // Elegant Vector Radar Wave Fallback
-            AirDropRadarFallback()
+            AirDropRadarFallback(color: color)
                 .frame(width: 22, height: 22)
         }
     }
@@ -391,15 +284,17 @@ struct AirDropIconView: View {
 
 /// Fallback radar wave drawing if system icns is ever unreachable
 struct AirDropRadarFallback: View {
+    var color: Color = .white
+
     var body: some View {
         ZStack {
             Circle()
-                .fill(Color.white)
+                .fill(color)
                 .frame(width: 4, height: 4)
 
             ForEach([7.0, 11.0, 15.0], id: \.self) { r in
                 Circle()
-                    .stroke(Color.white, lineWidth: 1.6)
+                    .stroke(color, lineWidth: 1.6)
                     .frame(width: r * 2, height: r * 2)
                     .mask(
                         HStack {
@@ -413,20 +308,22 @@ struct AirDropRadarFallback: View {
     }
 }
 
-// MARK: - WhatsApp Minimalist White Line Icon View
+// MARK: - WhatsApp Minimalist Line Icon View
 
 struct WhatsAppIconView: View {
+    var color: Color = .white
+
     var body: some View {
         ZStack {
-            // Speech bubble outline in pure white lines
+            // Speech bubble outline
             WhatsAppBubbleOutline()
-                .stroke(Color.white, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                .stroke(color, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
                 .frame(width: 20, height: 20)
 
-            // Phone handset in pure white — diagonal upright angle matching official WhatsApp logo
+            // Phone handset — diagonal upright angle matching official WhatsApp logo
             Image(systemName: "phone.fill")
                 .font(.system(size: 9.5, weight: .bold))
-                .foregroundColor(.white)
+                .foregroundColor(color)
                 .rotationEffect(.degrees(10))
                 .offset(x: 0.2, y: -0.2)
         }
@@ -471,8 +368,17 @@ struct WhatsAppBubbleOutline: Shape {
 private struct NSViewAccessor: NSViewRepresentable {
     let onView: (NSView) -> Void
 
+    final class Coordinator {
+        weak var lastReportedView: NSView?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
+        context.coordinator.lastReportedView = view
         DispatchQueue.main.async {
             self.onView(view)
         }
@@ -480,6 +386,8 @@ private struct NSViewAccessor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        guard context.coordinator.lastReportedView !== nsView else { return }
+        context.coordinator.lastReportedView = nsView
         DispatchQueue.main.async {
             self.onView(nsView)
         }
@@ -491,38 +399,71 @@ private struct NSViewAccessor: NSViewRepresentable {
 final class VisionOCRService {
 
     static let shared = VisionOCRService()
+    private let ocrQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.visionocr", qos: .userInitiated)
     private init() {}
+
+    /// Extracts recognized text from a full-resolution screenshot file URL, falling back to an image.
+    func recognizeText(fromFileURL url: URL, fallbackImage: NSImage) async -> String? {
+        await withCheckedContinuation { continuation in
+            ocrQueue.async {
+                if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                    continuation.resume(returning: Self.performOCR(on: cgImage))
+                    return
+                }
+                if let fallbackCG = fallbackImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    continuation.resume(returning: Self.performOCR(on: fallbackCG))
+                    return
+                }
+                continuation.resume(returning: nil)
+            }
+        }
+    }
 
     /// Extracts recognized text from an NSImage using Apple's Vision framework.
     func recognizeText(from image: NSImage) async -> String? {
-        guard let tiffData = image.tiffRepresentation,
-              let ciImage = CIImage(data: tiffData) else {
-            return nil
-        }
+        let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let tiffData = cgImage == nil ? image.tiffRepresentation : nil
 
         return await withCheckedContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                guard error == nil,
-                      let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(returning: nil)
+            ocrQueue.async {
+                if let cgImage {
+                    continuation.resume(returning: Self.performOCR(on: cgImage))
                     return
                 }
-
-                let textLines = observations.compactMap { $0.topCandidates(1).first?.string }
-                let fullText = textLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                continuation.resume(returning: fullText.isEmpty ? nil : fullText)
-            }
-
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = ["tr-TR", "en-US", "de-DE", "fr-FR", "es-ES"]
-
-            let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
+                if let tiffData, let ciImage = CIImage(data: tiffData) {
+                    continuation.resume(returning: Self.performOCR(onCIImage: ciImage))
+                    return
+                }
                 continuation.resume(returning: nil)
             }
+        }
+    }
+
+    private static func performOCR(on cgImage: CGImage) -> String? {
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        return performOCR(with: handler)
+    }
+
+    private static func performOCR(onCIImage ciImage: CIImage) -> String? {
+        let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+        return performOCR(with: handler)
+    }
+
+    private static func performOCR(with handler: VNImageRequestHandler) -> String? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["tr-TR", "en-US", "de-DE", "fr-FR", "es-ES"]
+
+        do {
+            try handler.perform([request])
+            guard let observations = request.results else { return nil }
+            let textLines = observations.compactMap { $0.topCandidates(1).first?.string }
+            let fullText = textLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return fullText.isEmpty ? nil : fullText
+        } catch {
+            return nil
         }
     }
 }

@@ -16,7 +16,7 @@ import OSLog
 @MainActor
 final class ClockTimerController: ClockTimerControlling {
 
-    private enum Control {
+    private enum Control: Sendable {
         case pauseResume
         case stop
 
@@ -41,6 +41,7 @@ final class ClockTimerController: ClockTimerControlling {
 
     private let logger = Logger(subsystem: "com.dynamicnotch.app", category: "ClockTimerController")
     private let workspace: NSWorkspace
+    private let axQueue = DispatchQueue(label: "com.dynamicnotch.clock-timer-controller.ax", qos: .userInitiated)
     private let buttonSearchAttempts: Int
     private let buttonSearchIntervalNanoseconds: UInt64
     private let clockBundleIdentifier = "com.apple.clock"
@@ -86,9 +87,15 @@ private extension ClockTimerController {
         let previousFrontmostApp = workspace.frontmostApplication
         let clockWasHidden = clockApplication?.isHidden ?? false
 
-        // 1. Fast path: button already exists in open Clock window
-        if let button = findButton(for: control) {
-            return press(button, control: control)
+        // 1. Fast path: button already exists in open Clock window (off-main AX lookup + press)
+        if let pid = clockApplication?.processIdentifier {
+            let fastResult = await findAndPressButtonOffMain(for: control, pid: pid)
+            if fastResult.found {
+                if !fastResult.pressed {
+                    logger.error("Clock timer \(control.debugName, privacy: .public) action failed.")
+                }
+                return fastResult.pressed
+            }
         }
 
         // 2. Slow path: Clock window is closed/minimized -> surface the timer tab via URL scheme
@@ -98,9 +105,21 @@ private extension ClockTimerController {
             return false
         }
 
-        // Wait for window and button to materialize
-        let button = await waitForButton(for: control)
-        let didPerformAction = button.map { press($0, control: control) } ?? false
+        // Wait for window and button to materialize (all AX traversal runs on axQueue)
+        var didPerformAction = false
+        for _ in 0..<buttonSearchAttempts {
+            if let pid = clockApplication?.processIdentifier {
+                let result = await findAndPressButtonOffMain(for: control, pid: pid)
+                if result.found {
+                    if !result.pressed {
+                        logger.error("Clock timer \(control.debugName, privacy: .public) action failed.")
+                    }
+                    didPerformAction = result.pressed
+                    break
+                }
+            }
+            try? await Task.sleep(nanoseconds: buttonSearchIntervalNanoseconds)
+        }
 
         if !didPerformAction {
             logger.error("Unable to find the Clock timer \(control.debugName, privacy: .public) control after surfacing Clock.")
@@ -119,20 +138,24 @@ private extension ClockTimerController {
         NSRunningApplication.runningApplications(withBundleIdentifier: clockBundleIdentifier).first
     }
 
-    private func waitForButton(for control: Control) async -> AXUIElement? {
-        for _ in 0..<buttonSearchAttempts {
-            if let button = findButton(for: control) {
-                return button
+    private func findAndPressButtonOffMain(for control: Control, pid: pid_t) async -> (found: Bool, pressed: Bool) {
+        await withCheckedContinuation { continuation in
+            axQueue.async {
+                let result = Self.findAndPressButtonSync(for: control, pid: pid)
+                continuation.resume(returning: result)
             }
-            try? await Task.sleep(nanoseconds: buttonSearchIntervalNanoseconds)
         }
-        return nil
     }
 
-    private func findButton(for control: Control) -> AXUIElement? {
-        guard let clockApplication else { return nil }
+    nonisolated private static func findAndPressButtonSync(for control: Control, pid: pid_t) -> (found: Bool, pressed: Bool) {
+        guard let button = findButton(for: control, pid: pid) else {
+            return (false, false)
+        }
+        return (true, press(button))
+    }
 
-        let appElement = AXUIElementCreateApplication(clockApplication.processIdentifier)
+    nonisolated private static func findButton(for control: Control, pid: pid_t) -> AXUIElement? {
+        let appElement = AXUIElementCreateApplication(pid)
         let focusedWindow: AXUIElement? = axAttribute(kAXFocusedWindowAttribute, from: appElement)
         let windows: [AXUIElement] = axAttribute(kAXWindowsAttribute, from: appElement) ?? []
 
@@ -153,7 +176,7 @@ private extension ClockTimerController {
         return nil
     }
 
-    private func findButton(for control: Control, in element: AXUIElement) -> AXUIElement? {
+    nonisolated private static func findButton(for control: Control, in element: AXUIElement) -> AXUIElement? {
         if isTargetButton(element, for: control) {
             return element
         }
@@ -168,7 +191,7 @@ private extension ClockTimerController {
         return nil
     }
 
-    private func isTargetButton(_ element: AXUIElement, for control: Control) -> Bool {
+    nonisolated private static func isTargetButton(_ element: AXUIElement, for control: Control) -> Bool {
         let role: String = axAttribute(kAXRoleAttribute, from: element) ?? ""
         guard role == kAXButtonRole as String else { return false }
 
@@ -207,12 +230,8 @@ private extension ClockTimerController {
         }
     }
 
-    private func press(_ button: AXUIElement, control: Control) -> Bool {
-        let didPress = AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
-        if !didPress {
-            logger.error("Clock timer \(control.debugName, privacy: .public) action failed.")
-        }
-        return didPress
+    nonisolated private static func press(_ button: AXUIElement) -> Bool {
+        AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
     }
 
     func restorePreviousFrontmostApp(
@@ -231,7 +250,7 @@ private extension ClockTimerController {
         previousFrontmostApp.activate()
     }
 
-    func axAttribute<T>(_ attribute: String, from element: AXUIElement) -> T? {
+    nonisolated private static func axAttribute<T>(_ attribute: String, from element: AXUIElement) -> T? {
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         guard result == .success else { return nil }

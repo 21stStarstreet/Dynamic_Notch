@@ -12,6 +12,8 @@ struct WelcomeAnimatedTextView: View {
 
     @State private var strokeProgress: CGFloat = 0.0
     @State private var isAnimating: Bool = false
+    @State private var cycleToken: Int = 0
+    @State private var pendingWorkItem: DispatchWorkItem? = nil
 
     var body: some View {
         ZStack {
@@ -53,20 +55,31 @@ struct WelcomeAnimatedTextView: View {
         .frame(width: 230, height: 48)
         .shadow(color: Color(red: 0.15, green: 0.60, blue: 1.0).opacity(0.18), radius: 6, y: 0)
         .onAppear {
+            cancelAnimationCycle()
             isAnimating = true
             strokeProgress = 0.0
-            DispatchQueue.main.async {
-                guard self.isAnimating else { return }
-                self.startAnimationCycle()
+            let token = cycleToken
+            let startWork = DispatchWorkItem {
+                guard token == self.cycleToken, self.isAnimating else { return }
+                self.startAnimationCycle(token: token)
             }
+            pendingWorkItem = startWork
+            DispatchQueue.main.async(execute: startWork)
         }
         .onDisappear {
-            isAnimating = false
+            cancelAnimationCycle()
         }
     }
 
-    private func startAnimationCycle() {
-        guard isAnimating else { return }
+    private func cancelAnimationCycle() {
+        cycleToken &+= 1
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        isAnimating = false
+    }
+
+    private func startAnimationCycle(token: Int) {
+        guard token == cycleToken, isAnimating else { return }
 
         // 1. Yazılma Aşaması (0.0 -> 1.0)
         withAnimation(.easeInOut(duration: 2.0)) {
@@ -74,8 +87,8 @@ struct WelcomeAnimatedTextView: View {
         }
 
         // 2. Yazıldıktan sonra tam haliyle bekleme süresi (1.1 saniye)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0 + 1.1) {
-            guard self.isAnimating else { return }
+        let eraseWork = DispatchWorkItem {
+            guard token == self.cycleToken, self.isAnimating else { return }
 
             // 3. Yavaşça ve kusursuzca silinme aşaması (1.0 -> 0.0)
             withAnimation(.easeInOut(duration: 1.6)) {
@@ -83,17 +96,21 @@ struct WelcomeAnimatedTextView: View {
             }
 
             // 4. Silinme bittiği an (1.6s + 0.05s mikro geçiş) pürüzsüzce sıradaki aksiyona aktar
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6 + 0.05) {
-                guard self.isAnimating else { return }
+            let nextWork = DispatchWorkItem {
+                guard token == self.cycleToken, self.isAnimating else { return }
 
                 if self.isSingleRound {
                     // 1 tur tamamlandı (yazılış siliniş) -> gecikmesiz, akışkan geçiş başlasın!
                     self.onCompletion?()
                 } else {
                     // Çok adımlı Onboarding içindeyse döngüyü sürdür
-                    self.startAnimationCycle()
+                    self.startAnimationCycle(token: token)
                 }
             }
+            self.pendingWorkItem = nextWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6 + 0.05, execute: nextWork)
         }
+        pendingWorkItem = eraseWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0 + 1.1, execute: eraseWork)
     }
 }

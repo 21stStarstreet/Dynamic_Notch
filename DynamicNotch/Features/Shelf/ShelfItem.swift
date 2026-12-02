@@ -12,6 +12,8 @@ struct ShelfItem: Identifiable, Equatable {
     let url: URL
     let name: String
     let fileSizeString: String
+    let isDirectory: Bool
+    let systemIconName: String
     let thumbnail: NSImage?
     let creationDate: Date
 
@@ -20,6 +22,7 @@ struct ShelfItem: Identifiable, Equatable {
         url: URL,
         name: String,
         fileSizeString: String,
+        isDirectory: Bool = false,
         thumbnail: NSImage? = nil,
         creationDate: Date = Date()
     ) {
@@ -27,6 +30,8 @@ struct ShelfItem: Identifiable, Equatable {
         self.url = url
         self.name = name
         self.fileSizeString = fileSizeString
+        self.isDirectory = isDirectory
+        self.systemIconName = Self.resolveSystemIconName(for: url, isDirectory: isDirectory)
         self.thumbnail = thumbnail
         self.creationDate = creationDate
     }
@@ -41,8 +46,8 @@ struct ShelfItem: Identifiable, Equatable {
         return ext.isEmpty ? "DOSYA" : ext.uppercased()
     }
 
-    /// SF Symbol icon associated with this file's type.
-    var systemIconName: String {
+    /// SF Symbol icon resolved once during item construction without disk I/O in view bodies.
+    private static func resolveSystemIconName(for url: URL, isDirectory: Bool) -> String {
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "jpg", "jpeg", "png", "heic", "webp", "gif", "tiff", "svg":
@@ -66,11 +71,7 @@ struct ShelfItem: Identifiable, Equatable {
         case "ppt", "pptx", "key":
             return "presentation.fill"
         default:
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                return "folder.fill"
-            }
-            return "doc.fill"
+            return isDirectory ? "folder.fill" : "doc.fill"
         }
     }
 }

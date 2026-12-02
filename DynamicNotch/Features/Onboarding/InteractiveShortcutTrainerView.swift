@@ -107,6 +107,8 @@ struct InteractiveShortcutTrainerView: View {
 
     @State private var localMonitor: Any? = nil
     @State private var globalMonitor: Any? = nil
+    @State private var autoAdvanceWorkItem: DispatchWorkItem? = nil
+    @State private var copyResetWorkItem: DispatchWorkItem? = nil
 
     private let shortcuts: [InteractiveShortcutItem] = [
         InteractiveShortcutItem(
@@ -221,6 +223,10 @@ struct InteractiveShortcutTrainerView: View {
             NotchViewModel.shared?.setKeyFocus(true)
         }
         .onDisappear {
+            autoAdvanceWorkItem?.cancel()
+            autoAdvanceWorkItem = nil
+            copyResetWorkItem?.cancel()
+            copyResetWorkItem = nil
             teardownMonitors()
             NotchViewModel.shared?.setKeyFocus(false)
         }
@@ -305,30 +311,26 @@ struct InteractiveShortcutTrainerView: View {
                 Spacer(minLength: 4)
 
                 // Previous / Next Mini Arrows
-                HStack(spacing: 3) {
-                    Button {
+                HStack(spacing: 5) {
+                    AppleTintedIconCircleButton(
+                        systemImage: "chevron.left",
+                        role: .neutral,
+                        diameter: 24,
+                        iconSize: 10,
+                        isDisabled: currentIndex == 0
+                    ) {
                         navigate(direction: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white.opacity(currentIndex > 0 ? 0.75 : 0.25))
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(Color.white.opacity(0.06)))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(currentIndex == 0)
 
-                    Button {
+                    AppleTintedIconCircleButton(
+                        systemImage: "chevron.right",
+                        role: .neutral,
+                        diameter: 24,
+                        iconSize: 10,
+                        isDisabled: currentIndex >= shortcuts.count - 1
+                    ) {
                         navigate(direction: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white.opacity(currentIndex < shortcuts.count - 1 ? 0.75 : 0.25))
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(Color.white.opacity(0.06)))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(currentIndex == shortcuts.count - 1)
                 }
             }
             .padding(.horizontal, 2)
@@ -419,8 +421,12 @@ struct InteractiveShortcutTrainerView: View {
                         )
                         .frame(width: idx == currentIndex ? 7 : 5, height: idx == currentIndex ? 7 : 5)
                         .onTapGesture {
+                            autoAdvanceWorkItem?.cancel()
+                            autoAdvanceWorkItem = nil
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
                                 currentIndex = idx
+                                isSuccessBurst = false
+                                isTargetKeyPressed = false
                             }
                         }
                 }
@@ -453,64 +459,25 @@ struct InteractiveShortcutTrainerView: View {
 
             // Action Buttons: [ Tüm Kısayolları Kopyala ] and [ Geç ]
             HStack(spacing: 10) {
-                // 1. Copy All Shortcuts Button
-                Button {
+                AppleTintedCapsuleButton(
+                    title: isCopied ? "Kopyalandı!" : "Tüm kısayolları kopyala",
+                    systemImage: isCopied ? "checkmark" : "doc.on.doc",
+                    role: isCopied ? .success : .neutral,
+                    size: .compact,
+                    fillsWidth: false
+                ) {
                     copyAllShortcuts()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .bold))
-
-                        Text(isCopied ? "Kopyalandı!" : "Tüm kısayolları kopyala")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    }
-                    .foregroundColor(isCopied ? Color(red: 0.20, green: 0.85, blue: 0.45) : .white.opacity(0.92))
-                    .padding(.horizontal, 13)
-                    .frame(height: 28)
-                    .background(
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(isCopied ? Color(red: 0.20, green: 0.85, blue: 0.45).opacity(0.16) : Color.white.opacity(0.10))
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(isCopied ? Color(red: 0.20, green: 0.85, blue: 0.45).opacity(0.55) : Color.white.opacity(0.18), lineWidth: 1)
-                        }
-                    )
                 }
-                .buttonStyle(.plain)
 
-                // 2. Proceed / Skip Button ("Geç")
-                Button {
+                AppleTintedCapsuleButton(
+                    title: "Geç",
+                    trailingSystemImage: "arrow.right",
+                    role: .success,
+                    size: .compact,
+                    fillsWidth: false
+                ) {
                     onProceed?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("Geç")
-                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .frame(height: 28)
-                    .background(
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [
-                                            Color(red: 0.20, green: 0.85, blue: 0.45),
-                                            Color(red: 0.15, green: 0.70, blue: 0.35)
-                                        ],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.white.opacity(0.35), lineWidth: 1)
-                        }
-                    )
-                    .shadow(color: Color(red: 0.20, green: 0.85, blue: 0.45).opacity(0.35), radius: 6, y: 1.5)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.top, 4)
         }
@@ -522,6 +489,8 @@ struct InteractiveShortcutTrainerView: View {
     private func navigate(direction: Int) {
         let newIdx = currentIndex + direction
         guard newIdx >= 0 && newIdx < shortcuts.count else { return }
+        autoAdvanceWorkItem?.cancel()
+        autoAdvanceWorkItem = nil
         withAnimation(.spring(response: 0.32, dampingFraction: 0.75)) {
             currentIndex = newIdx
             isSuccessBurst = false
@@ -541,18 +510,22 @@ struct InteractiveShortcutTrainerView: View {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
 
         // Automatically advance to the next shortcut after 0.75s or finish if all done
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+        autoAdvanceWorkItem?.cancel()
+        let work = DispatchWorkItem {
             withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
                 isSuccessBurst = false
                 isTargetKeyPressed = false
                 if completedKeys.count == shortcuts.count {
                     isAllCompleted = true
+                    teardownMonitors()
                     onAllCompletedChanged?(true)
                 } else if currentIndex + 1 < shortcuts.count {
                     currentIndex += 1
                 }
             }
         }
+        autoAdvanceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
     }
 
     // MARK: - Copy All Shortcuts to Clipboard
@@ -578,16 +551,21 @@ DynamicNotch Klavye Kısayolları:
             isCopied = true
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+        copyResetWorkItem?.cancel()
+        let resetWork = DispatchWorkItem {
             withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
                 isCopied = false
             }
         }
+        copyResetWorkItem = resetWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: resetWork)
     }
 
     // MARK: - Keyboard Monitoring
 
     private func setupMonitors() {
+        teardownMonitors()
+
         // Local Monitor: captures key events when notch panel is key window
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
             handleKeyEvent(event)
@@ -597,6 +575,7 @@ DynamicNotch Klavye Kısayolları:
         // Global Monitor: captures modifier flags even if another app is active
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { event in
             DispatchQueue.main.async {
+                guard !self.isAllCompleted else { return }
                 self.isOptionPressed = event.modifierFlags.contains(.option)
                 self.isShiftPressed = event.modifierFlags.contains(.shift)
             }

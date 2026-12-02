@@ -8,4 +8,11 @@ protocol ClockTimerMonitoring: AnyObject {
 
     func startMonitoring()
     func stopMonitoring()
+    func stopMonitoringSynchronously()
+}
+
+extension ClockTimerMonitoring {
+    func stopMonitoringSynchronously() {
+        stopMonitoring()
+    }
 }

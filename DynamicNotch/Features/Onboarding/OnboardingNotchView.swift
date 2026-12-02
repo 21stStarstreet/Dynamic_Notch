@@ -13,7 +13,6 @@ struct OnboardingNotchView: View {
     let onFinish: () -> Void
 
     @Environment(\.openURL) private var openURL
-    @State private var hoveredButton: String? = nil
     @State private var isShortcutsAllCompleted: Bool = false
 
     var body: some View {
@@ -57,7 +56,7 @@ struct OnboardingNotchView: View {
                     paginationDots
                     Spacer()
                 }
-                .frame(height: 28)
+                .frame(height: 32)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -107,29 +106,15 @@ struct OnboardingNotchView: View {
 
     private var bottomActionBar: some View {
         HStack(alignment: .center, spacing: 0) {
-            // Secondary Action (Geç / Ayarları Aç / GitHub'da Aç / Telegram'a Katıl)
+            // Secondary Action (Geç / Atla / Ayarları Aç / Telegram'a Katıl)
             if let secTitle = step.secondaryButtonTitle {
-                Button(action: handleSecondaryAction) {
-                    Text(secTitle)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .padding(.horizontal, 14)
-                        .frame(height: 28)
-                        .background(
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color.white.opacity(0.10))
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Color.white.opacity(0.16), lineWidth: 1)
-                            }
-                        )
-                }
-                .buttonStyle(.plain)
-                .scaleEffect(hoveredButton == "secondary" ? 1.02 : 1.0)
-                .onHover { isHovered in
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
-                        hoveredButton = isHovered ? "secondary" : nil
-                    }
+                AppleTintedCapsuleButton(
+                    title: secTitle,
+                    role: .neutral,
+                    size: .compact,
+                    fillsWidth: false
+                ) {
+                    handleSecondaryAction()
                 }
             }
 
@@ -140,48 +125,15 @@ struct OnboardingNotchView: View {
 
             Spacer()
 
-            // Primary Action (Sürdür / Başla)
-            Button(action: handlePrimaryAction) {
-                HStack(spacing: 5) {
-                    Text(step.primaryButtonTitle)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-
-                    if step != .community {
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 10, weight: .bold))
-                    } else {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .frame(height: 28)
-                .background(
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        step.accentColor,
-                                        step.accentColor.opacity(0.82)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.white.opacity(0.28), lineWidth: 1)
-                    }
-                )
-                .shadow(color: step.accentColor.opacity(0.35), radius: 6, y: 1)
-            }
-            .buttonStyle(.plain)
-            .scaleEffect(hoveredButton == "primary" ? 1.02 : 1.0)
-            .onHover { isHovered in
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
-                    hoveredButton = isHovered ? "primary" : nil
-                }
+            // Primary Action (Sürdür / İzinlere Geç / Başla)
+            AppleTintedCapsuleButton(
+                title: step.primaryButtonTitle,
+                trailingSystemImage: step != .community ? "arrow.right" : "checkmark",
+                role: .custom(step.accentColor),
+                size: .compact,
+                fillsWidth: false
+            ) {
+                handlePrimaryAction()
             }
         }
     }

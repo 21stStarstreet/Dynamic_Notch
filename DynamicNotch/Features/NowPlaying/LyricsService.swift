@@ -14,10 +14,33 @@ final class LyricsService {
 
     private final class CachedLyrics {
         let lyrics: TrackLyrics?
-        init(_ lyrics: TrackLyrics?) {
+        let expiresAt: Date?
+        init(_ lyrics: TrackLyrics?, expiresAt: Date? = nil) {
             self.lyrics = lyrics
+            self.expiresAt = expiresAt
         }
     }
+
+    private static let lrcLineRegex = try? NSRegularExpression(
+        pattern: #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)"#,
+        options: []
+    )
+
+    private static let sanitizeRegexes: [NSRegularExpression] = [
+        #" - Remastered.*$"#,
+        #" - \d{4} Remaster.*$"#,
+        #" \(Remastered.*\)"#,
+        #" \[Remastered.*\]"#,
+        #" - Single Version.*$"#,
+        #" - Deluxe Edition.*$"#,
+        #" - Bonus Track.*$"#,
+        #" - Live.*$"#,
+        #" \(Live.*\)"#,
+        #" \(feat\..*?\)"#,
+        #" \[feat\..*?\]"#,
+        #" \(with.*?\)"#,
+        #" \[with.*?\]"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     private let cache = NSCache<NSString, CachedLyrics>()
     private let urlSession: URLSession
@@ -49,7 +72,11 @@ final class LyricsService {
 
         let cacheKey = makeCacheKey(title: cleanTitle, artist: cleanArtist)
         if let cached = cache.object(forKey: cacheKey as NSString) {
-            return cached.lyrics
+            if let expiresAt = cached.expiresAt, Date() >= expiresAt {
+                cache.removeObject(forKey: cacheKey as NSString)
+            } else {
+                return cached.lyrics
+            }
         }
 
         var plainFallback: TrackLyrics? = nil
@@ -109,7 +136,7 @@ final class LyricsService {
         }
 
         // Cache the empty result for 60 seconds to avoid repeating failed network requests
-        cache.setObject(CachedLyrics(nil), forKey: cacheKey as NSString)
+        cache.setObject(CachedLyrics(nil, expiresAt: Date().addingTimeInterval(60.0)), forKey: cacheKey as NSString)
         return nil
     }
 
@@ -234,8 +261,7 @@ final class LyricsService {
 
         // Matches [mm:ss.xx], [mm:ss.xxx], [m:ss.xx], [mm:ss]
         // Group 1: Minutes, Group 2: Seconds, Group 3: Subseconds/Milliseconds (optional), Group 4: Text
-        let pattern = #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+        guard let regex = Self.lrcLineRegex else {
             return []
         }
 
@@ -319,27 +345,9 @@ final class LyricsService {
         var cleanTitle = title
 
         // Remove typical stream/metadata suffixes that break exact search
-        let patterns = [
-            #" - Remastered.*$"#,
-            #" - \d{4} Remaster.*$"#,
-            #" \(Remastered.*\)"#,
-            #" \[Remastered.*\]"#,
-            #" - Single Version.*$"#,
-            #" - Deluxe Edition.*$"#,
-            #" - Bonus Track.*$"#,
-            #" - Live.*$"#,
-            #" \(Live.*\)"#,
-            #" \(feat\..*?\)"#,
-            #" \[feat\..*?\]"#,
-            #" \(with.*?\)"#,
-            #" \[with.*?\]"#
-        ]
-
-        for pat in patterns {
-            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
-                let range = NSRange(location: 0, length: cleanTitle.utf16.count)
-                cleanTitle = regex.stringByReplacingMatches(in: cleanTitle, options: [], range: range, withTemplate: "")
-            }
+        for regex in Self.sanitizeRegexes {
+            let range = NSRange(location: 0, length: cleanTitle.utf16.count)
+            cleanTitle = regex.stringByReplacingMatches(in: cleanTitle, options: [], range: range, withTemplate: "")
         }
 
         cleanTitle = cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -117,51 +117,53 @@ struct VPNUptimeView: View {
     let connectedDate: Date
     var isCompact: Bool = false
 
-    @State private var uptimeString: String = "00:00"
-    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
 
     var body: some View {
-        Group {
-            if isCompact {
-                Text(uptimeString)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(.notchIndigo)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .contentTransition(.numericText())
-            } else {
-                HStack(spacing: 5.5) {
-                    Circle()
-                        .fill(Color.notchIndigo)
-                        .frame(width: 5, height: 5)
-
-                    Text(uptimeString)
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .contentTransition(.numericText())
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.notchIndigo.opacity(0.20))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(Color.notchIndigo.opacity(0.38), lineWidth: 1.0)
-                        )
-                )
+        if !isNotchContentVisible {
+            uptimeBody(for: formatUptime(from: connectedDate, at: Date()))
+        } else {
+            TimelineView(.periodic(from: connectedDate, by: 1.0)) { context in
+                uptimeBody(for: formatUptime(from: connectedDate, at: context.date))
             }
-        }
-        .onReceive(timer) { _ in
-            uptimeString = formatUptime(from: connectedDate)
-        }
-        .onAppear {
-            uptimeString = formatUptime(from: connectedDate)
         }
     }
 
-    private func formatUptime(from date: Date) -> String {
-        let elapsed = max(0, Int(Date().timeIntervalSince(date)))
+    @ViewBuilder
+    private func uptimeBody(for uptimeString: String) -> some View {
+        if isCompact {
+            Text(uptimeString)
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.notchIndigo)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .contentTransition(.numericText())
+        } else {
+            HStack(spacing: 5.5) {
+                Circle()
+                    .fill(Color.notchIndigo)
+                    .frame(width: 5, height: 5)
+
+                Text(uptimeString)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .contentTransition(.numericText())
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.notchIndigo.opacity(0.20))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.notchIndigo.opacity(0.38), lineWidth: 1.0)
+                    )
+            )
+        }
+    }
+
+    private func formatUptime(from date: Date, at now: Date) -> String {
+        let elapsed = max(0, Int(now.timeIntervalSince(date)))
         let hours   = elapsed / 3600
         let minutes = (elapsed % 3600) / 60
         let seconds = elapsed % 60

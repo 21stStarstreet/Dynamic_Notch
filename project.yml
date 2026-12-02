@@ -14,6 +14,15 @@ settings:
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "-"
     GENERATE_INFOPLIST_FILE: NO
+  configs:
+    Release:
+      COPY_PHASE_STRIP: YES
+      DEAD_CODE_STRIPPING: YES
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      DEBUG_INFORMATION_FORMAT: "dwarf-with-dsym"
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
 
 targets:
   DynamicNotch:
@@ -28,19 +37,41 @@ targets:
     info:
       path: DynamicNotch/Info.plist
       properties:
+        CFBundleShortVersionString: "1.10.25"
+        CFBundleVersion: "1.10.25"
+        CFBundleIconFile: AppIcon
+        CFBundleIconName: AppIcon
+        CFBundleLocalizations:
+          - tr
+          - en
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.mustafatiras.DynamicNotch
+            CFBundleURLSchemes:
+              - dynamicnotch
         LSUIElement: true
         NSHighResolutionCapable: true
+        NSAppleEventsUsageDescription: "Spotify ve Apple Music medya bilgilerini göstermek ve Apple Notlar uygulamasına hızlı not kaydetmek için gereklidir."
         NSBluetoothAlwaysUsageDescription: "Bluetooth cihazlarının bağlantı ve kopma bildirimlerini DynamicNotch üzerinde göstermek için gereklidir."
         NSBluetoothPeripheralUsageDescription: "Bluetooth cihazlarının bağlantı durumunu DynamicNotch üzerinde göstermek için gereklidir."
         NSMicrophoneUsageDescription: "Ses görselleştirici efektini çalıştırmak için gereklidir."
-        NSAppleEventsUsageDescription: "Spotify ve Apple Music medya bilgilerini DynamicNotch üzerinde göstermek için gereklidir."
         NSLocationUsageDescription: "Bağlı olunan Wi-Fi ağ adını (SSID) göstermek için gereklidir."
         NSLocationWhenInUseUsageDescription: "Bağlı olunan Wi-Fi ağ adını (SSID) göstermek için gereklidir."
+        NSDesktopFolderUsageDescription: "Ekran görüntülerini DynamicNotch üzerinde anında önizlemek ve paylaşım seçeneklerini sunmak için gereklidir."
+        NSDocumentsFolderUsageDescription: "Belgeler klasöründeki ekran görüntülerini DynamicNotch üzerinde önizlemek ve paylaşmak için gereklidir."
+        NSDownloadsFolderUsageDescription: "İndirilenler klasöründeki ekran görüntülerini DynamicNotch üzerinde önizlemek ve paylaşmak için gereklidir."
+        NSCalendarsUsageDescription: "Yaklaşan toplantıları ve etkinlikleri DynamicNotch üzerinde akıllı bildirim ve tek tıkla katılım kartı olarak göstermek için gereklidir."
+        NSCalendarsFullAccessUsageDescription: "Yaklaşan toplantıları ve etkinlikleri DynamicNotch üzerinde akıllı bildirim ve tek tıkla katılım kartı olarak göstermek için gereklidir."
+        NSRemindersUsageDescription: "DynamicNotch üzerinden hızlı anımsatıcı ekleyebilmeniz ve Apple Anımsatıcılar ile eşzamanlayabilmeniz için gereklidir."
+        NSRemindersFullAccessUsageDescription: "DynamicNotch üzerinden hızlı anımsatıcı ekleyebilmeniz ve Apple Anımsatıcılar ile eşzamanlayabilmeniz için gereklidir."
+        NSCameraUsageDescription: "Toplantı öncesi hızlı ayna kontrolü yapmak için kamera erişimi gereklidir."
     entitlements:
       path: DynamicNotch/DynamicNotch.entitlements
       properties:
         com.apple.security.app-sandbox: false
         com.apple.security.automation.apple-events: true
+        com.apple.security.personal-information.calendars: true
+        com.apple.security.personal-information.location: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nutreon.dynamicnotch
@@ -51,6 +82,7 @@ targets:
         ENABLE_APP_SANDBOX: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         COMBINE_HIDPI_IMAGES: YES
+        OTHER_CODE_SIGN_FLAGS: "--requirements '=designated => identifier \"com.nutreon.dynamicnotch\"'"
     dependencies:
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework
@@ -62,3 +94,4 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: CoreWLAN.framework
       - sdk: Network.framework
+      - sdk: EventKit.framework

@@ -156,11 +156,15 @@ struct DownloadProgressView: View {
         }
     }
 
-    static func formatBytes(_ bytes: Int64) -> String {
+    private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useMB, .useGB, .useKB]
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        return formatter
+    }()
+
+    static func formatBytes(_ bytes: Int64) -> String {
+        byteFormatter.string(fromByteCount: bytes)
     }
 
     // MARK: - Smart File Type SF Symbol Mapper

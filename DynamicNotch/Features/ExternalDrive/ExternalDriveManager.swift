@@ -14,7 +14,7 @@ extension Notification.Name {
 }
 
 @MainActor
-final class ExternalDriveManager: ObservableObject {
+final class ExternalDriveManager: ObservableObject, ObserverLifecycleManaging {
 
     static let shared = ExternalDriveManager()
 
@@ -22,14 +22,81 @@ final class ExternalDriveManager: ObservableObject {
     @Published private(set) var ejectingDriveURLs: Set<URL> = []
     @Published private(set) var lastEjectedDriveName: String? = nil
 
+    private let scanQueue = DispatchQueue(label: "com.nutreon.dynamicnotch.externaldrive.scan", qos: .utility)
+    private var scanGeneration: UInt64 = 0
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
+
     private init() {
         setupObservers()
         refreshMountedDrives()
     }
 
+    deinit {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+    }
+
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if workspaceObservers.isEmpty {
+            setupObservers()
+        }
+        if !isLifecyclePaused {
+            refreshMountedDrives()
+        }
+    }
+
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        teardownObservers()
+        scanGeneration &+= 1
+        if !mountedDrives.isEmpty {
+            mountedDrives = []
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if !paused && isLifecycleStarted {
+            refreshMountedDrives()
+        }
+    }
+
+    private func teardownObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
     // MARK: - Drive Scanning & Inspection
 
-    func refreshMountedDrives() {
+    func refreshMountedDrives(completion: (() -> Void)? = nil) {
+        scanGeneration &+= 1
+        let generation = scanGeneration
+
+        scanQueue.async { [weak self] in
+            let drives = Self.scanMountedDrivesOffMain()
+            Task { @MainActor [weak self] in
+                if let self, self.scanGeneration == generation {
+                    if self.mountedDrives != drives {
+                        self.mountedDrives = drives
+                    }
+                }
+                completion?()
+            }
+        }
+    }
+
+    nonisolated private static func scanMountedDrivesOffMain() -> [ExternalDriveItem] {
         let keys: Set<URLResourceKey> = [
             .volumeNameKey,
             .volumeLocalizedNameKey,
@@ -110,9 +177,7 @@ final class ExternalDriveManager: ObservableObject {
             drives.append(item)
         }
 
-        if self.mountedDrives != drives {
-            self.mountedDrives = drives
-        }
+        return drives
     }
 
     // MARK: - Observers
@@ -120,33 +185,36 @@ final class ExternalDriveManager: ObservableObject {
     private func setupObservers() {
         let center = NSWorkspace.shared.notificationCenter
 
-        center.addObserver(
+        let mountObs = center.addObserver(
             forName: NSWorkspace.didMountNotification,
             object: nil,
             queue: .main
         ) { [weak self] note in
+            let mountedURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
             Task { @MainActor [weak self] in
-                self?.refreshMountedDrives()
-                if let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL {
-                    self?.handleDriveMounted(url: url)
+                self?.refreshMountedDrives {
+                    if let mountedURL {
+                        self?.handleDriveMounted(url: mountedURL)
+                    }
                 }
             }
         }
 
-        center.addObserver(
+        let unmountObs = center.addObserver(
             forName: NSWorkspace.didUnmountNotification,
             object: nil,
             queue: .main
         ) { [weak self] note in
+            let unmountedURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
             Task { @MainActor [weak self] in
                 self?.refreshMountedDrives()
-                if let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL {
-                    self?.ejectingDriveURLs.remove(url)
+                if let unmountedURL {
+                    self?.ejectingDriveURLs.remove(unmountedURL)
                 }
             }
         }
 
-        center.addObserver(
+        let renameObs = center.addObserver(
             forName: NSWorkspace.didRenameVolumeNotification,
             object: nil,
             queue: .main
@@ -155,6 +223,8 @@ final class ExternalDriveManager: ObservableObject {
                 self?.refreshMountedDrives()
             }
         }
+
+        workspaceObservers.append(contentsOf: [mountObs, unmountObs, renameObs])
     }
 
     private func handleDriveMounted(url: URL) {
@@ -165,7 +235,10 @@ final class ExternalDriveManager: ObservableObject {
     // MARK: - Actions
 
     func eject(drive: ExternalDriveItem, completion: ((Bool) -> Void)? = nil) {
-        guard !ejectingDriveURLs.contains(drive.url) else { return }
+        guard !ejectingDriveURLs.contains(drive.url) else {
+            completion?(false)
+            return
+        }
         ejectingDriveURLs.insert(drive.url)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -174,11 +247,18 @@ final class ExternalDriveManager: ObservableObject {
                 try NSWorkspace.shared.unmountAndEjectDevice(at: drive.url)
                 success = true
             } catch {
+                #if DEBUG
                 print("[ExternalDriveManager] Eject failed: \(error.localizedDescription)")
+                #else
+                _ = error
+                #endif
             }
 
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self else {
+                    completion?(false)
+                    return
+                }
                 self.ejectingDriveURLs.remove(drive.url)
                 if success {
                     self.lastEjectedDriveName = drive.name

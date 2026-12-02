@@ -21,6 +21,9 @@ struct AudioVisualizerView: View {
     var tint: Color = .white
     var trackInfo: NowPlayingInfo? = nil
     var isCompact: Bool = false
+    var isPaused: Bool = false
+
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
 
     private var maxHeights: [CGFloat] {
         isCompact
@@ -59,7 +62,8 @@ struct AudioVisualizerView: View {
 
     var body: some View {
         let seed = trackSeed
-        TimelineView(.animation(minimumInterval: isCompact ? (1.0 / 30.0) : (1.0 / 45.0), paused: !isPlaying)) { timeline in
+        let shouldAnimate = isPlaying && !isPaused && isNotchContentVisible
+        TimelineView(.animation(minimumInterval: isCompact ? (1.0 / 30.0) : (1.0 / 45.0), paused: !shouldAnimate)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(0..<4, id: \.self) { index in
@@ -71,12 +75,6 @@ struct AudioVisualizerView: View {
                         )
                 }
             }
-            .shadow(
-                color: isPlaying ? tint.opacity(0.40) : .clear,
-                radius: isPlaying ? (isCompact ? 1.5 : 2.5) : 0.0,
-                x: 0,
-                y: 0
-            )
         }
         .frame(width: totalWidth, height: totalHeight)
         .animation(.spring(response: 0.30, dampingFraction: 0.75), value: isPlaying)

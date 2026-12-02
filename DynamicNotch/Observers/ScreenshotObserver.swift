@@ -20,10 +20,12 @@ import AppKit
 import Combine
 import CoreServices
 import Darwin
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - ScreenshotObserver
 
-final class ScreenshotObserver: ObservableObject {
+final class ScreenshotObserver: ObservableObject, ObserverLifecycleManaging {
 
     // MARK: - Published State
 
@@ -32,40 +34,70 @@ final class ScreenshotObserver: ObservableObject {
     // MARK: - Private State
 
     private var eventStream: FSEventStreamRef?
-    private var metadataQuery: NSMetadataQuery?
-    private var pollTimer: DispatchSourceTimer?
-    private var clipboardPollTimer: DispatchSourceTimer?
     private var workspaceObservers: [NSObjectProtocol] = []
 
     /// Ancestor root directories passed to FSEventStreamCreate (deduplicated to prevent overlapping streams)
     private var fseventRoots: [URL] = []
 
-    /// All specific directories whose mtime is tracked and polled every 0.5s
-    private var monitoredFolders: [URL] = []
-    private var folderLastModDates: [String: Date] = [:]
+    /// All specific directories tracked across FSEvents and `screencaptureui` scans
+    private let folderStateLock = NSLock()
+    private var _monitoredFolders: [URL] = []
+    private var monitoredFolders: [URL] {
+        get {
+            folderStateLock.lock()
+            defer { folderStateLock.unlock() }
+            return _monitoredFolders
+        }
+        set {
+            folderStateLock.lock()
+            _monitoredFolders = newValue
+            folderStateLock.unlock()
+        }
+    }
     private var activeSharePickerDelegate: NSSharingServicePickerDelegate?
 
-    // Thread-safe set of paths already processed
-    private let handledQueue = DispatchQueue(label: "com.dynamicnotch.ssobserver.handled", attributes: .concurrent)
+    // Thread-safe, bounded (FIFO <= 500) set of paths already claimed for alert delivery
+    private let handledLock = NSLock()
     private var _handledPaths: Set<String> = []
-    private var handledPaths: Set<String> {
-        get { handledQueue.sync { _handledPaths } }
-    }
+    private var _handledOrder: [String] = []
+    private static let maxHandledPaths = 500
+
     private func markHandled(_ path: String) {
         let normalized = (path as NSString).standardizingPath
-        handledQueue.async(flags: .barrier) { self._handledPaths.insert(normalized) }
+        handledLock.lock()
+        if _handledPaths.insert(normalized).inserted {
+            _handledOrder.append(normalized)
+            if _handledOrder.count > Self.maxHandledPaths {
+                let evicted = _handledOrder.removeFirst()
+                _handledPaths.remove(evicted)
+            }
+        }
+        handledLock.unlock()
     }
+
+    private func tryMarkHandled(_ path: String) -> Bool {
+        let normalized = (path as NSString).standardizingPath
+        handledLock.lock()
+        defer { handledLock.unlock() }
+        guard _handledPaths.insert(normalized).inserted else { return false }
+        _handledOrder.append(normalized)
+        if _handledOrder.count > Self.maxHandledPaths {
+            let evicted = _handledOrder.removeFirst()
+            _handledPaths.remove(evicted)
+        }
+        return true
+    }
+
     private func isHandled(_ path: String) -> Bool {
         let normalized = (path as NSString).standardizingPath
-        return handledQueue.sync { self._handledPaths.contains(normalized) }
+        handledLock.lock()
+        defer { handledLock.unlock() }
+        return _handledPaths.contains(normalized)
     }
 
     let validExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff"]
     let processingQueue = DispatchQueue(label: "com.dynamicnotch.ssobserver.processing", qos: .userInitiated)
-
-    // Clipboard tracking (exclusively accessed on Main Thread — NSPasteboard is NOT thread-safe)
-    private var lastPasteboardChangeCount: Int = 0
-    private var isSelfWritingPasteboard: Bool = false
+    private let pasteboardSubscriberID = UUID()
 
     // Thread-safe tracking for last `screencaptureui` finish timestamp
     private let screencaptureTimeLock = NSLock()
@@ -83,38 +115,138 @@ final class ScreenshotObserver: ObservableObject {
         return Date().timeIntervalSince(lastTime) <= interval
     }
 
-    // Preference refresh tick counter (1.0s * 30 = 30s)
-    private var pollTickCount: Int = 0
-    private var cachedCustomScreenshotName: String? = nil
+    private var _cachedCustomScreenshotName: String? = nil
+    private var cachedCustomScreenshotName: String? {
+        get {
+            folderStateLock.lock()
+            defer { folderStateLock.unlock() }
+            return _cachedCustomScreenshotName
+        }
+        set {
+            folderStateLock.lock()
+            _cachedCustomScreenshotName = newValue
+            folderStateLock.unlock()
+        }
+    }
+    private var isLifecycleStarted: Bool = true
+    private var isLifecyclePaused: Bool = false
+    private var lifecycleGeneration: UInt64 = 0
 
     // MARK: - Init / Deinit
 
-    init() {
+    init(autoStart: Bool = true) {
+        self.isLifecycleStarted = autoStart
+        guard autoStart else { return }
         #if DEBUG
-        print("[ScreenshotObserver] 🚀 Başlatılıyor...")
+        print("[ScreenshotObserver] 🚀 Başlatılıyor (arka plan indeksleme)...")
         #endif
-        if Thread.isMainThread {
-            lastPasteboardChangeCount = NSPasteboard.general.changeCount
-        } else {
-            DispatchQueue.main.sync {
-                lastPasteboardChangeCount = NSPasteboard.general.changeCount
-            }
+        Task { @MainActor [weak self] in
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+            self.beginAsyncWatching()
         }
-        resolveWatchedFolders()
-        setupFSEventStream()
-        setupWorkspaceAppObserver()
-        setupSpotlightQuery()
-        setupPollingTimer()
-        #if DEBUG
-        print("[ScreenshotObserver] ✅ Tüm 4 izleme katmanı aktif. İzlenen klasörler: \(monitoredFolders.map(\.path))")
-        #endif
     }
 
     deinit {
+        let subscriberID = pasteboardSubscriberID
+        Task { @MainActor in
+            PasteboardMonitorService.shared.unsubscribe(id: subscriberID)
+        }
         stopWatching()
         #if DEBUG
         print("[ScreenshotObserver] 🛑 Durduruldu.")
         #endif
+    }
+
+    @MainActor
+    func start() {
+        guard !isLifecycleStarted else { return }
+        isLifecycleStarted = true
+        if !isLifecyclePaused {
+            beginAsyncWatching()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard isLifecycleStarted else { return }
+        isLifecycleStarted = false
+        lifecycleGeneration &+= 1
+        PasteboardMonitorService.shared.unsubscribe(id: pasteboardSubscriberID)
+        stopWatching()
+    }
+
+    @MainActor
+    func setPaused(_ paused: Bool) {
+        guard isLifecyclePaused != paused else { return }
+        isLifecyclePaused = paused
+        if paused {
+            lifecycleGeneration &+= 1
+            PasteboardMonitorService.shared.unsubscribe(id: pasteboardSubscriberID)
+            if let stream = eventStream {
+                FSEventStreamStop(stream)
+            }
+        } else if isLifecycleStarted {
+            subscribeToPasteboard()
+            if let stream = eventStream {
+                FSEventStreamStart(stream)
+                if workspaceObservers.isEmpty {
+                    setupWorkspaceAppObserver()
+                }
+                scheduleRefreshWatchedFolders()
+            } else {
+                beginAsyncWatching()
+            }
+        }
+    }
+
+    @MainActor
+    private func subscribeToPasteboard() {
+        PasteboardMonitorService.shared.subscribe(id: pasteboardSubscriberID) { [weak self] change in
+            self?.handlePasteboardChange(change)
+        }
+    }
+
+    @MainActor
+    private func beginAsyncWatching() {
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+
+        if workspaceObservers.isEmpty {
+            setupWorkspaceAppObserver()
+        }
+        subscribeToPasteboard()
+        scheduleAsyncFolderResolution(generation: generation)
+    }
+
+    private func scheduleAsyncFolderResolution(generation: UInt64) {
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            let resolvedRoots = self.resolveWatchedFolders()
+            let folderPaths = self.monitoredFolders.map(\.path)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.lifecycleGeneration == generation,
+                      self.isLifecycleStarted,
+                      !self.isLifecyclePaused else { return }
+
+                self.fseventRoots = resolvedRoots
+                if self.eventStream == nil {
+                    self.setupFSEventStream()
+                }
+                #if DEBUG
+                print("[ScreenshotObserver] ✅ İzleme katmanları aktif. İzlenen klasörler: \(folderPaths)")
+                #else
+                _ = folderPaths
+                #endif
+            }
+        }
+    }
+
+    private func scheduleRefreshWatchedFolders() {
+        processingQueue.async { [weak self] in
+            self?.refreshWatchedFoldersIfChanged()
+        }
     }
 
     // MARK: - Directory Resolution
@@ -206,7 +338,8 @@ final class ScreenshotObserver: ObservableObject {
         return results
     }
 
-    private func resolveWatchedFolders() {
+    /// Resolves watched directories and seeds pre-existing files on `processingQueue`, returning deduplicated FSEvent roots.
+    private func resolveWatchedFolders() -> [URL] {
         var specificFolders: [URL] = []
         var seenPaths = Set<String>()
 
@@ -284,33 +417,30 @@ final class ScreenshotObserver: ObservableObject {
                 uniqueRoots.append(candidate)
             }
         }
-        fseventRoots = uniqueRoots
 
-        // Cache initial modification dates and mark pre-existing files as handled
+        // Seed only recent pre-existing screenshots (<= 120s) so old files don't thrash the bounded FIFO set
         let now = Date()
-        for folder in monitoredFolders {
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: folder.path),
-               let modDate = attrs[.modificationDate] as? Date {
-                folderLastModDates[folder.path] = modDate
-            }
-
+        for folder in specificFolders {
             if let files = try? FileManager.default.contentsOfDirectory(
                 at: folder,
                 includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             ) {
-                for file in files {
+                for file in files where validExtensions.contains(file.pathExtension.lowercased()) {
                     let vals = try? file.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
                     let fileDate = vals?.creationDate ?? vals?.contentModificationDate ?? Date.distantPast
-                    if now.timeIntervalSince(fileDate) > 8.0 {
+                    let elapsed = now.timeIntervalSince(fileDate)
+                    if elapsed > 8.0 && elapsed <= 120.0 {
                         markHandled(file.standardizedFileURL.path)
                     }
                 }
             }
         }
+
+        return uniqueRoots
     }
 
-    /// Dynamically re-checks com.apple.screencapture preferences. If screenshot folder changed, updates live watchers.
+    /// Dynamically re-checks com.apple.screencapture preferences on `processingQueue`. If screenshot folder changed, updates live watchers on main.
     private func refreshWatchedFoldersIfChanged() {
         let currentPrimary = Self.primaryScreenshotDirectory()
         if let customName = CFPreferencesCopyAppValue("name" as CFString, "com.apple.screencapture" as CFString) as? String,
@@ -324,8 +454,12 @@ final class ScreenshotObserver: ObservableObject {
             #if DEBUG
             print("[ScreenshotObserver] 🔄 Ekran görüntüsü hedefi değişti: \(currentPrimary.path). İzleyiciler güncelleniyor...")
             #endif
-            resolveWatchedFolders()
-            restartFSEventStream()
+            let updatedRoots = resolveWatchedFolders()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                self.fseventRoots = updatedRoots
+                self.restartFSEventStream()
+            }
         }
     }
 
@@ -340,13 +474,14 @@ final class ScreenshotObserver: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] note in
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.apple.screencaptureui" else { return }
             #if DEBUG
             print("[ScreenshotObserver] ⚡️ screencaptureui kapandı! Anlık tarama başlatılıyor...")
             #endif
-            self?.recordScreencaptureUIEvent()
-            self?.scanAllWatchedFolders()
+            self.recordScreencaptureUIEvent()
+            self.handleScreencaptureUIEnded()
         }
         workspaceObservers.append(termObs)
 
@@ -355,33 +490,40 @@ final class ScreenshotObserver: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] note in
+            guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.apple.screencaptureui" else { return }
             #if DEBUG
             print("[ScreenshotObserver] ⚡️ screencaptureui pasife geçti! Taranıyor...")
             #endif
-            self?.recordScreencaptureUIEvent()
-            self?.scanAllWatchedFolders()
+            self.recordScreencaptureUIEvent()
+            self.handleScreencaptureUIEnded()
         }
         workspaceObservers.append(deactObs)
-
-        let sleepObs = center.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.pausePollingTimers()
-        }
-        workspaceObservers.append(sleepObs)
 
         let wakeObs = center.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.setupPollingTimer()
+            Task { @MainActor [weak self] in
+                guard let self, self.isLifecycleStarted && !self.isLifecyclePaused else { return }
+                if self.eventStream != nil {
+                    self.scheduleRefreshWatchedFolders()
+                } else {
+                    self.beginAsyncWatching()
+                }
+            }
         }
         workspaceObservers.append(wakeObs)
+    }
+
+    private func handleScreencaptureUIEnded() {
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            self.refreshWatchedFoldersIfChanged()
+            self.scanAllWatchedFoldersSynchronously()
+        }
     }
 
     // MARK: - Tier 2: Kernel FSEventStream
@@ -406,21 +548,22 @@ final class ScreenshotObserver: ObservableObject {
             guard let info = clientCallBackInfo else { return }
             let observer = Unmanaged<ScreenshotObserver>.fromOpaque(info).takeUnretainedValue()
             let paths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as! [String]
+            guard !paths.isEmpty else { return }
 
-            for path in paths {
-                let url = URL(fileURLWithPath: path)
-                let ext = url.pathExtension.lowercased()
+            observer.processingQueue.async {
+                for path in paths {
+                    let url = URL(fileURLWithPath: path)
+                    let ext = url.pathExtension.lowercased()
 
-                if observer.validExtensions.contains(ext) {
-                    #if DEBUG
-                    print("[ScreenshotObserver] 🔔 FSEvent görsel dosya: \(url.lastPathComponent)")
-                    #endif
-                    observer.processPotentialScreenshot(url: url)
-                } else {
-                    var isDir: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-                        observer.processingQueue.async {
-                            observer.scanFolderDirectly(folder: url, recursive: true, maxDepth: 2)
+                    if observer.validExtensions.contains(ext) {
+                        #if DEBUG
+                        print("[ScreenshotObserver] 🔔 FSEvent görsel dosya: \(url.lastPathComponent)")
+                        #endif
+                        observer.processPotentialScreenshot(url: url)
+                    } else {
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                            observer.scanFolderDirectly(folder: url, recursive: false, maxDepth: 0)
                         }
                     }
                 }
@@ -472,71 +615,24 @@ final class ScreenshotObserver: ObservableObject {
         setupFSEventStream()
     }
 
-    // MARK: - Tier 3: Smart Polling & Clipboard Check
-
-    private func setupPollingTimer() {
-        pausePollingTimers()
-
-        // Folder mtime & preferences polling stays on background queue (1.0s with leeway; prefs checked every 30s)
-        let timer = DispatchSource.makeTimerSource(queue: processingQueue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(250))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.checkFolderModifications()
-
-            self.pollTickCount += 1
-            if self.pollTickCount >= 30 {
-                self.pollTickCount = 0
-                self.refreshWatchedFoldersIfChanged()
-            }
-        } 
-        timer.resume()
-        self.pollTimer = timer
-
-        // NSPasteboard polling MUST run on the Main Thread because AppKit's NSPasteboard
-        // maintains unsynchronized internal caches and is not thread-safe.
-        let pbTimer = DispatchSource.makeTimerSource(queue: .main)
-        pbTimer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(150))
-        pbTimer.setEventHandler { [weak self] in
-            self?.checkClipboardForScreenshotOnMain()
-        }
-        pbTimer.resume()
-        self.clipboardPollTimer = pbTimer
-    }
-
-    private func pausePollingTimers() {
-        pollTimer?.cancel()
-        pollTimer = nil
-        clipboardPollTimer?.cancel()
-        clipboardPollTimer = nil
-    }
-
-    private func checkFolderModifications() {
-        for folder in monitoredFolders {
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: folder.path),
-                  let currentModDate = attrs[.modificationDate] as? Date else { continue }
-
-            let lastKnown = folderLastModDates[folder.path] ?? Date.distantPast
-            if currentModDate > lastKnown {
-                folderLastModDates[folder.path] = currentModDate
-                scanFolderDirectly(folder: folder, recursive: false)
-            }
-        }
-    }
+    // MARK: - Tier 3: Directory Scan Helpers
 
     func scanAllWatchedFolders() {
         processingQueue.async { [weak self] in
-            guard let self else { return }
-            let primary = Self.primaryScreenshotDirectory()
-            self.scanFolderDirectly(folder: primary, recursive: true, maxDepth: 2)
-
-            for folder in self.monitoredFolders {
-                self.scanFolderDirectly(folder: folder, recursive: false)
-            }
+            self?.scanAllWatchedFoldersSynchronously()
         }
     }
 
-    func scanFolderDirectly(folder: URL, recursive: Bool = true, maxDepth: Int = 1) {
+    private func scanAllWatchedFoldersSynchronously() {
+        let primary = Self.primaryScreenshotDirectory()
+        scanFolderDirectly(folder: primary, recursive: true, maxDepth: 1)
+
+        for folder in monitoredFolders {
+            scanFolderDirectly(folder: folder, recursive: false, maxDepth: 0)
+        }
+    }
+
+    func scanFolderDirectly(folder: URL, recursive: Bool = false, maxDepth: Int = 0) {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: folder,
             includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey, .isDirectoryKey],
@@ -562,34 +658,17 @@ final class ScreenshotObserver: ObservableObject {
         }
     }
 
-    // MARK: - Tier 4: Clipboard Screenshot Observer (Cmd+Ctrl+Shift+3/4)
+    // MARK: - Tier 4: Unified Clipboard Screenshot Handler (Cmd+Ctrl+Shift+3/4)
 
-    private func checkClipboardForScreenshotOnMain() {
-        dispatchPrecondition(condition: .onQueue(.main))
+    @MainActor
+    private func handlePasteboardChange(_ change: SharedPasteboardChange) {
+        guard isLifecycleStarted && !isLifecyclePaused else { return }
 
-        let pb = NSPasteboard.general
-        let currentCount = pb.changeCount
-        guard currentCount != lastPasteboardChangeCount else { return }
-        lastPasteboardChangeCount = currentCount
-
-        guard !isSelfWritingPasteboard else { return }
-
-        guard let types = pb.types, !types.isEmpty else { return }
+        let types = change.types
 
         // 1. Files copied in Finder (Cmd+C on image or any file):
         // NEVER treat file copies as screenshots! They belong in the Clipboard History.
-        let hasFileURL = types.contains(NSPasteboard.PasteboardType("public.file-url")) ||
-                         types.contains(.fileURL) ||
-                         types.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType"))
-        if hasFileURL {
-            return
-        }
-
-        let hasURLMetadata = types.contains(.URL) ||
-                             types.contains(NSPasteboard.PasteboardType("public.url"))
-        if hasURLMetadata,
-           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           urls.contains(where: { $0.isFileURL }) {
+        if change.containsFileURLs() {
             return
         }
 
@@ -631,99 +710,50 @@ final class ScreenshotObserver: ObservableObject {
             }
         }
 
-        // Extract immutable image bytes on Main Thread, then decode/write/thumbnail off Main Thread
-        let pngData = pb.data(forType: .png)
-        let tiffData = (pngData == nil) ? pb.data(forType: .tiff) : nil
-        let fallbackImage: NSImage? = (pngData == nil && tiffData == nil) ? NSImage(pasteboard: pb) : nil
-        guard pngData != nil || tiffData != nil || fallbackImage != nil else { return }
+        // Reuse already-captured pasteboard payload cleanly off main thread
+        let payload = change.readImagePayload()
+        guard payload.pngData != nil || payload.tiffData != nil || payload.fallbackImage != nil else { return }
 
+        scheduleClipboardScreenshotPublish(
+            pngData: payload.pngData,
+            tiffData: payload.tiffData,
+            fallbackImage: payload.fallbackImage
+        )
+    }
+
+    private func scheduleClipboardScreenshotPublish(pngData: Data?, tiffData: Data?, fallbackImage: NSImage?) {
         processingQueue.async { [weak self] in
             self?.publishClipboardScreenshot(pngData: pngData, tiffData: tiffData, fallbackImage: fallbackImage)
         }
     }
 
     private func publishClipboardScreenshot(pngData: Data?, tiffData: Data?, fallbackImage: NSImage?) {
-        let image: NSImage?
-        if let pngData, let decoded = NSImage(data: pngData) {
-            image = decoded
-        } else if let tiffData, let decoded = NSImage(data: tiffData) {
-            image = decoded
-        } else {
-            image = fallbackImage
+        let encodedPNG = pngData ?? ClipboardObserver.encodePNGData(from: tiffData, fallbackImage: fallbackImage)
+        let writeData = encodedPNG ?? tiffData
+        let ext = encodedPNG != nil ? "png" : "tiff"
+
+        guard let thumbnail = ClipboardObserver.makePreviewThumbnail(
+            data: encodedPNG ?? tiffData,
+            fallbackImage: fallbackImage,
+            maxPixelSize: 512
+        ) ?? (fallbackImage.map { createThumbnail(from: $0, maxDimension: 512) }) else {
+            return
         }
-        guard let image else { return }
 
-        // Save a cached copy to temp directory so AirDrop / WhatsApp / Preview have a valid fileURL
+        // Save compressed bytes directly to temp directory so AirDrop / WhatsApp / Preview have a valid fileURL
         let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Screenshot_Clipboard_\(Int(Date().timeIntervalSince1970)).png")
-
-        if let pngData {
-            try? pngData.write(to: tempURL)
-        } else if let tiff = tiffData ?? image.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let encodedPNG = rep.representation(using: .png, properties: [:]) {
-            try? encodedPNG.write(to: tempURL)
+            .appendingPathComponent("Screenshot_Clipboard_\(UUID().uuidString).\(ext)")
+        if let writeData {
+            try? writeData.write(to: tempURL, options: .atomic)
         }
 
         #if DEBUG
         print("[ScreenshotObserver] 📋 Panoya ekran görüntüsü alındı (Gerçek Screenshot kısayolu)!")
         #endif
-        let thumbnail = createThumbnail(from: image, maxDimension: 512)
         let item = ScreenshotItem(fileURL: tempURL, thumbnail: thumbnail, createdAt: Date())
 
         DispatchQueue.main.async { [weak self] in
             self?.screenshotEvent = item
-        }
-    }
-
-    // MARK: - Spotlight Query (Tier 2 Fallback)
-
-    private func setupSpotlightQuery() {
-        let query = NSMetadataQuery()
-        query.predicate = NSPredicate(format: "kMDItemIsScreenCapture == 1")
-        query.searchScopes = [NSMetadataQueryUserHomeScope]
-
-        NotificationCenter.default.addObserver(
-            forName: .NSMetadataQueryDidUpdate,
-            object: query,
-            queue: .main
-        ) { [weak self] _ in
-            self?.handleSpotlightResults(query: query)
-        }
-
-        NotificationCenter.default.addObserver(
-            forName: .NSMetadataQueryDidFinishGathering,
-            object: query,
-            queue: .main
-        ) { [weak self] _ in
-            self?.handleSpotlightResults(query: query)
-        }
-
-        query.start()
-        self.metadataQuery = query
-    }
-
-    private func handleSpotlightResults(query: NSMetadataQuery) {
-        query.disableUpdates()
-        var pendingURLs: [URL] = []
-        let now = Date()
-        for i in 0..<query.resultCount {
-            guard let item = query.result(at: i) as? NSMetadataItem,
-                  let path = item.value(forAttribute: NSMetadataItemPathKey) as? String else { continue }
-            let url = URL(fileURLWithPath: path)
-            let creationDate = item.value(forAttribute: NSMetadataItemFSCreationDateKey) as? Date ?? Date.distantPast
-            guard abs(now.timeIntervalSince(creationDate)) <= 60.0 else { continue }
-            guard !isHandled(url.standardizedFileURL.path) else { continue }
-            pendingURLs.append(url)
-        }
-        query.enableUpdates()
-
-        guard !pendingURLs.isEmpty else { return }
-        processingQueue.async { [weak self] in
-            guard let self else { return }
-            for url in pendingURLs {
-                self.processPotentialScreenshot(url: url)
-            }
         }
     }
 
@@ -736,12 +766,6 @@ final class ScreenshotObserver: ObservableObject {
             FSEventStreamRelease(stream)
             eventStream = nil
         }
-        pollTimer?.cancel()
-        pollTimer = nil
-        clipboardPollTimer?.cancel()
-        clipboardPollTimer = nil
-        metadataQuery?.stop()
-        metadataQuery = nil
 
         let center = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers {
@@ -854,20 +878,20 @@ final class ScreenshotObserver: ObservableObject {
             return
         }
 
-        // Mark handled immediately to prevent double alerts
-        markHandled(path)
+        // Mark handled atomically right before decoding to prevent TOCTOU duplicate alerts
+        guard tryMarkHandled(path) else { return }
         #if DEBUG
         print("[ScreenshotObserver] 📸 Yeni ekran görüntüsü algılandı: \(filename) (\(fileSize) byte)")
         #endif
 
-        // Load image and publish
+        // Downsample and publish off Main Thread (zero full-res Retina decode)
         processingQueue.async { [weak self] in
             self?.loadAndPublish(url: url, attempt: 0)
         }
     }
 
     private func loadAndPublish(url: URL, attempt: Int) {
-        guard let image = NSImage(contentsOf: url) else {
+        guard let thumbnail = ClipboardObserver.makePreviewThumbnail(url: url, maxPixelSize: 512) else {
             if attempt < 10 {
                 processingQueue.asyncAfter(deadline: .now() + 0.20) { [weak self] in
                     self?.loadAndPublish(url: url, attempt: attempt + 1)
@@ -880,7 +904,6 @@ final class ScreenshotObserver: ObservableObject {
             return
         }
 
-        let thumbnail = createThumbnail(from: image, maxDimension: 512)
         let item = ScreenshotItem(fileURL: url, thumbnail: thumbnail, createdAt: Date())
 
         #if DEBUG
@@ -895,26 +918,13 @@ final class ScreenshotObserver: ObservableObject {
     // MARK: - Thumbnail Generation
 
     private func createThumbnail(from image: NSImage, maxDimension: CGFloat) -> NSImage {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return image }
-
-        let scale = min(maxDimension / size.width, maxDimension / size.height, 1.0)
-        let targetSize = NSSize(
-            width: max(1, size.width * scale),
-            height: max(1, size.height * scale)
-        )
-
-        let result = NSImage(size: targetSize)
-        result.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(
-            in: NSRect(origin: .zero, size: targetSize),
-            from: NSRect(origin: .zero, size: size),
-            operation: .copy,
-            fraction: 1.0
-        )
-        result.unlockFocus()
-        return result
+        if let cgThumb = ClipboardObserver.makePreviewThumbnail(
+            fallbackImage: image,
+            maxPixelSize: max(1, Int(maxDimension.rounded()))
+        ) {
+            return cgThumb
+        }
+        return image
     }
 
     // MARK: - Share Actions
@@ -927,20 +937,12 @@ final class ScreenshotObserver: ObservableObject {
         }
     }
 
+    @MainActor
     func shareViaWhatsApp(for item: ScreenshotItem) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in
-                self?.shareViaWhatsApp(for: item)
-            }
-            return
-        }
-
-        isSelfWritingPasteboard = true
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([item.fileURL as NSURL])
-        lastPasteboardChangeCount = pb.changeCount
-        isSelfWritingPasteboard = false
+        PasteboardMonitorService.shared.ignoreChangeCount(pb.changeCount, for: pasteboardSubscriberID)
 
         if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.whatsapp.WhatsApp") {
             NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
@@ -993,15 +995,8 @@ final class ScreenshotObserver: ObservableObject {
         NSWorkspace.shared.open(item.fileURL)
     }
 
+    @MainActor
     func copyToClipboard(for item: ScreenshotItem) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in
-                self?.copyToClipboard(for: item)
-            }
-            return
-        }
-
-        isSelfWritingPasteboard = true
         let pb = NSPasteboard.general
         pb.clearContents()
 
@@ -1012,14 +1007,15 @@ final class ScreenshotObserver: ObservableObject {
         objectsToCopy.append(item.fileURL as NSURL)
 
         pb.writeObjects(objectsToCopy)
-        lastPasteboardChangeCount = pb.changeCount
-        isSelfWritingPasteboard = false
+        PasteboardMonitorService.shared.ignoreChangeCount(pb.changeCount, for: pasteboardSubscriberID)
     }
 
     // MARK: - Simulation
 
     func simulateScreenshot() {
+        #if DEBUG
         print("[ScreenshotObserver] 🎭 Simülasyon başlatılıyor...")
+        #endif
 
         // Look for existing real screenshots in primary directory and monitored folders
         var candidateFolders = [Self.primaryScreenshotDirectory()]
@@ -1039,25 +1035,44 @@ final class ScreenshotObserver: ObservableObject {
                         return d1 > d2
                     }
 
-                if let latest = imageFiles.first, let image = NSImage(contentsOf: latest) {
-                    let thumb = createThumbnail(from: image, maxDimension: 512)
+                if let latest = imageFiles.first,
+                   let thumb = ClipboardObserver.makePreviewThumbnail(url: latest, maxPixelSize: 512) {
                     let item = ScreenshotItem(fileURL: latest, thumbnail: thumb, createdAt: Date())
+                    #if DEBUG
                     print("[ScreenshotObserver] 🎭 Gerçek dosya ile simüle ediliyor: \(latest.lastPathComponent)")
+                    #endif
                     DispatchQueue.main.async { [weak self] in self?.screenshotEvent = item }
                     return
                 }
             }
         }
 
-        // Synthetic image fallback
+        // Synthetic image fallback via offscreen CGContext (zero lockFocus)
         let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("DynamicNotch_MockSS_\(Int(Date().timeIntervalSince1970)).png")
-        let mockImage = NSImage(size: NSSize(width: 320, height: 200))
-        mockImage.lockFocus()
-        NSGradient(
-            starting: NSColor(red: 0.1, green: 0.3, blue: 0.9, alpha: 1),
-            ending: NSColor(red: 0.6, green: 0.1, blue: 0.9, alpha: 1)
-        )?.draw(in: NSRect(x: 0, y: 0, width: 320, height: 200), angle: 45)
+            .appendingPathComponent("DynamicNotch_MockSS_\(UUID().uuidString).png")
+        let width = 320
+        let height = 200
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return }
+
+        let colors = [
+            CGColor(red: 0.1, green: 0.3, blue: 0.9, alpha: 1),
+            CGColor(red: 0.6, green: 0.1, blue: 0.9, alpha: 1)
+        ] as CFArray
+        if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0, 1]) {
+            ctx.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: width, y: height), options: [])
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
         ("DynamicNotch 📸" as NSString).draw(
             at: NSPoint(x: 60, y: 85),
             withAttributes: [
@@ -1065,15 +1080,18 @@ final class ScreenshotObserver: ObservableObject {
                 .foregroundColor: NSColor.white
             ]
         )
-        mockImage.unlockFocus()
+        NSGraphicsContext.restoreGraphicsState()
 
-        if let tiff = mockImage.tiffRepresentation,
-           let bmp = NSBitmapImageRep(data: tiff),
-           let png = bmp.representation(using: .png, properties: [:]) {
-            try? png.write(to: tempURL)
+        guard let cgImage = ctx.makeImage() else { return }
+        let mockImage = NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+
+        if let png = ClipboardObserver.encodePNGData(fallbackImage: mockImage) {
+            try? png.write(to: tempURL, options: .atomic)
         }
 
+        #if DEBUG
         print("[ScreenshotObserver] 🎭 Sentetik görsel ile simüle ediliyor.")
+        #endif
         let item = ScreenshotItem(fileURL: tempURL, thumbnail: mockImage, createdAt: Date())
         DispatchQueue.main.async { [weak self] in self?.screenshotEvent = item }
     }

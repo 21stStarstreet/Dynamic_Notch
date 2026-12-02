@@ -186,7 +186,18 @@ struct TimerItem: Equatable, Identifiable {
     }
 
     var compactFormattedRemaining: String {
-        let rem = remaining
+        compactFormattedRemaining(at: Date())
+    }
+
+    func remaining(at date: Date) -> TimeInterval {
+        if isPaused {
+            return remainingWhenPaused ?? remaining
+        }
+        return max(0, endDate.timeIntervalSince(date))
+    }
+
+    func compactFormattedRemaining(at date: Date) -> String {
+        let rem = remaining(at: date)
         let hours = Int(rem) / 3600
         let minutes = (Int(rem) % 3600) / 60
         let seconds = Int(rem) % 60

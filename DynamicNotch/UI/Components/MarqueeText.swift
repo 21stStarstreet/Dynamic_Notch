@@ -21,9 +21,10 @@ struct MarqueeText: View {
     var speed: Double = 28.0   // points per second
     var isPaused: Bool = false
 
+    @Environment(\.isNotchContentVisible) private var isNotchContentVisible
     @State private var offset: CGFloat = 0
     @State private var isScrolling: Bool = false
-    @State private var animationEpoch: Int = 0
+    @State private var scrollDuration: Double = 2.5
     @State private var animationToken: Int = 0
     @State private var pendingWorkItem: DispatchWorkItem? = nil
 
@@ -39,8 +40,13 @@ struct MarqueeText: View {
             .font(font)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .id(animationEpoch)
             .offset(x: offset)
+            .animation(
+                isScrolling
+                    ? .linear(duration: scrollDuration).repeatForever(autoreverses: true)
+                    : .linear(duration: 0.01),
+                value: offset
+            )
             .frame(width: safeWidth, height: lineHeight, alignment: .leading)
             .clipped()
             .mask(
@@ -67,6 +73,9 @@ struct MarqueeText: View {
             .onChange(of: isPaused) { _, _ in
                 recalculateAndAnimate()
             }
+            .onChange(of: isNotchContentVisible) { _, _ in
+                recalculateAndAnimate()
+            }
             .onDisappear {
                 cancelPendingAndReset()
             }
@@ -76,23 +85,14 @@ struct MarqueeText: View {
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         animationToken &+= 1
-
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            offset = 0
-        }
-
-        if isScrolling {
-            isScrolling = false
-            animationEpoch &+= 1
-        }
+        isScrolling = false
+        offset = 0
     }
 
     private func recalculateAndAnimate() {
         cancelPendingAndReset()
 
-        guard !isPaused, containerWidth > 0 else { return }
+        guard !isPaused, isNotchContentVisible, containerWidth > 0 else { return }
 
         let textWidth = NotchSizeCalculator.measureText(text, font: nsFont)
         guard textWidth > containerWidth + 1.0 else { return }
@@ -102,14 +102,10 @@ struct MarqueeText: View {
         let token = animationToken
 
         let workItem = DispatchWorkItem {
-            guard token == animationToken, !isPaused else { return }
+            guard token == animationToken, !isPaused, isNotchContentVisible else { return }
+            scrollDuration = duration
             isScrolling = true
-            withAnimation(
-                .linear(duration: duration)
-                .repeatForever(autoreverses: true)
-            ) {
-                offset = -travelDistance
-            }
+            offset = -travelDistance
         }
         pendingWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: workItem)

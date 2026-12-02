@@ -12,9 +12,6 @@ struct ExternalDriveView: View {
     let drives: [ExternalDriveItem]
     @ObservedObject private var manager = ExternalDriveManager.shared
 
-    @State private var hoveredFinderId: String? = nil
-    @State private var hoveredEjectId: String? = nil
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Header Row
@@ -31,21 +28,15 @@ struct ExternalDriveView: View {
                 Spacer()
 
                 if drives.count > 1 {
-                    Button {
+                    AppleTintedCapsuleButton(
+                        title: "Tümünü Çıkar",
+                        systemImage: "eject.fill",
+                        role: .destructive,
+                        size: .micro,
+                        fillsWidth: false
+                    ) {
                         manager.ejectAll()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "eject.fill")
-                                .font(.system(size: 9, weight: .semibold))
-                            Text("Tümünü Çıkar")
-                                .font(.system(size: 9.5, weight: .medium))
-                        }
-                        .foregroundColor(.white.opacity(0.85))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.white.opacity(0.12)))
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 4)
@@ -62,8 +53,6 @@ struct ExternalDriveView: View {
 
     private func driveRow(drive: ExternalDriveItem) -> some View {
         let isEjecting = manager.ejectingDriveURLs.contains(drive.url)
-        let isHoveredFinder = (hoveredFinderId == drive.id)
-        let isHoveredEject = (hoveredEjectId == drive.id)
 
         return HStack(alignment: .center, spacing: 10) {
             // Left: High-resolution Finder Disk Icon
@@ -135,51 +124,31 @@ struct ExternalDriveView: View {
 
             // Right Actions: Finder + Eject Buttons
             HStack(spacing: 6) {
-                // Finder Button
-                Button {
+                AppleTintedIconCircleButton(
+                    systemImage: "folder.fill",
+                    role: .neutral,
+                    diameter: 28,
+                    iconSize: 11
+                ) {
                     manager.openInFinder(drive: drive)
-                } label: {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(isHoveredFinder ? .white : .white.opacity(0.70))
-                        .frame(width: 26, height: 26)
-                        .background(
-                            Circle().fill(Color.white.opacity(isHoveredFinder ? 0.20 : 0.08))
-                        )
                 }
-                .buttonStyle(.plain)
                 .help("Finder'da Aç")
-                .onHover { h in
-                    withAnimation(.easeInOut(duration: 0.15)) { hoveredFinderId = h ? drive.id : nil }
-                }
 
-                // Eject Button
-                Button {
-                    manager.eject(drive: drive)
-                } label: {
-                    if isEjecting {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 26, height: 26)
-                    } else {
-                        Image(systemName: "eject.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(isHoveredEject ? .notchRed : .white.opacity(0.70))
-                            .frame(width: 26, height: 26)
-                            .background(
-                                Circle().fill(
-                                    isHoveredEject
-                                        ? Color.notchRed.opacity(0.20)
-                                        : Color.white.opacity(0.08)
-                                )
-                            )
+                if isEjecting {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                        .frame(width: 28, height: 28)
+                } else {
+                    AppleTintedIconCircleButton(
+                        systemImage: "eject.fill",
+                        role: .destructive,
+                        diameter: 28,
+                        iconSize: 10.5
+                    ) {
+                        manager.eject(drive: drive)
                     }
-                }
-                .buttonStyle(.plain)
-                .disabled(isEjecting)
-                .help("Güvenle Çıkar")
-                .onHover { h in
-                    withAnimation(.easeInOut(duration: 0.15)) { hoveredEjectId = h ? drive.id : nil }
+                    .help("Güvenle Çıkar")
                 }
             }
         }

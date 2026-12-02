@@ -114,7 +114,6 @@ struct NowPlayingView: View {
                         onScrubStart: {
                             isDraggingScrubber = true
                             scrubbedTime = viewModel.liveElapsedTime
-                            NotchViewModel.shared?.beginControlInteraction()
                         },
                         onScrubChanged: { newTime in
                             scrubbedTime = newTime
@@ -123,7 +122,6 @@ struct NowPlayingView: View {
                             isDraggingScrubber = false
                             viewModel.liveElapsedTime = finalTime
                             observer.seek(to: finalTime)
-                            NotchViewModel.shared?.endControlInteraction()
                         }
                     )
 
@@ -159,7 +157,12 @@ struct NowPlayingView: View {
                         .padding(.horizontal, 2)
                         .padding(.top, 4)
 
-                    SynchronizedLyricsView(viewModel: viewModel, observer: observer)
+                    SynchronizedLyricsView(
+                        lyricsState: viewModel.lyricsState,
+                        viewModel: viewModel,
+                        accentColor: viewModel.accentColor,
+                        observer: observer
+                    )
                 }
                 .transition(.opacity)
             } else if viewModel.isVolumeExpanded {
@@ -199,6 +202,9 @@ struct NowPlayingView: View {
         }
         .onChange(of: info) { _, newInfo in
             viewModel.sync(with: newInfo)
+        }
+        .onDisappear {
+            viewModel.pauseTickTimer()
         }
     }
 
